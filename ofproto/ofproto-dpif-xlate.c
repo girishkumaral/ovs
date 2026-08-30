@@ -3707,6 +3707,14 @@ process_special(struct xlate_ctx *ctx, const struct xport *xport)
     }
 }
 
+/* Returns true if the route uses a gateway. */
+static bool
+route_gw_is_set(const struct in6_addr *gw)
+{
+    return ipv6_addr_is_set(gw)
+           && (!IN6_IS_ADDR_V4MAPPED(gw) || in6_addr_get_mapped_ipv4(gw));
+}
+
 static int
 tnl_route_lookup_flow(const struct xlate_ctx *ctx,
                       const struct flow *oflow,
@@ -3723,12 +3731,7 @@ tnl_route_lookup_flow(const struct xlate_ctx *ctx,
         return -ENOENT;
     }
 
-    if (ipv6_addr_is_set(&gw) &&
-        (!IN6_IS_ADDR_V4MAPPED(&gw) || in6_addr_get_mapped_ipv4(&gw))) {
-        *ip = gw;
-    } else {
-        *ip = dst;
-    }
+    *ip = route_gw_is_set(&gw) ? gw : dst;
 
     HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
         if (!strncmp(xbridge->name, out_dev, IFNAMSIZ)) {
@@ -4454,6 +4457,64 @@ static bool check_neighbor_reply(struct xlate_ctx *ctx, struct flow *flow)
     return false;
 }
 
+/* Returns true if 'ip' is directly reachable through 'xport'. */
+static bool
+is_onlink(const struct xport *xport, uint32_t mark,
+          const struct in6_addr *ip, const struct in6_addr *src)
+{
+    struct in6_addr src6 = *src;
+    char out_dev[IFNAMSIZ];
+    struct in6_addr gw;
+
+    if (!ovs_router_lookup(mark, ip, out_dev, &src6, &gw)
+        || route_gw_is_set(&gw)) {
+        return false;
+    }
+
+    return !strcmp(out_dev, netdev_get_name(xport->netdev));
+}
+
+/* Learn the outer source MAC of a native tunnel packet from the decoded
+ * copy 'pop_flow'. */
+static void
+tnl_snoop_decap(struct xlate_ctx *ctx, const struct xport *xport,
+                const struct flow *flow, const struct flow *pop_flow)
+{
+    struct in6_addr s_ip6, src;
+    uint32_t mark;
+
+    if (flow->dl_type == htons(ETH_TYPE_IP)) {
+        in6_addr_set_mapped_ipv4(&s_ip6, flow->nw_src);
+    } else {
+        s_ip6 = flow->ipv6_src;
+    }
+
+    /* Learn the outer source MAC only if the return route is on-link through
+     * the tunnel termination device.  Skip learning if the tunnel's egress
+     * parameters or the return route are unknown. */
+    if (tnl_port_get_egress_params(pop_flow, &mark, &src)
+        && is_onlink(xport, mark, &s_ip6, &src)) {
+        tnl_neigh_set(ctx->xbridge->name, &s_ip6, flow->dl_src);
+    }
+}
+
+/* Returns a reference to the netdev of datapath port 'odp_port' in 'dpif',
+ * or NULL if none exists.  The caller must close the returned netdev. */
+static struct netdev *
+tnl_dpif_port_netdev(const struct dpif *dpif, odp_port_t odp_port)
+{
+    struct dpif_port dpif_port;
+    struct netdev *netdev = NULL;
+
+    if (!dpif_port_query_by_number(dpif, odp_port, &dpif_port, false)) {
+        if (netdev_open(dpif_port.name, dpif_port.type, &netdev)) {
+            netdev = NULL;
+        }
+        dpif_port_destroy(&dpif_port);
+    }
+    return netdev;
+}
+
 static bool
 terminate_native_tunnel(struct xlate_ctx *ctx, const struct xport *xport,
                         struct flow *flow, struct flow_wildcards *wc,
@@ -4479,17 +4540,34 @@ terminate_native_tunnel(struct xlate_ctx *ctx, const struct xport *xport,
                             ctx->xin->allow_side_effects);
         } else if (*tnl_port != ODPP_NONE &&
                    ctx->xin->allow_side_effects &&
+                   ctx->xin->packet &&
                    dl_type_is_ip_any(flow->dl_type)) {
-            struct eth_addr mac = flow->dl_src;
-            struct in6_addr s_ip6;
+            struct dp_packet_batch batch;
+            struct netdev *tnl_netdev;
+            struct flow pop_flow;
 
-            if (flow->dl_type == htons(ETH_TYPE_IP)) {
-                in6_addr_set_mapped_ipv4(&s_ip6, flow->nw_src);
-            } else {
-                s_ip6 = flow->ipv6_src;
+            /* Decode a copy of the packet to get the tunnel key and inner
+             * packet type, keeping 'xport' and the outer source MAC. */
+            tnl_netdev = tnl_dpif_port_netdev(ctx->xbridge->dpif, *tnl_port);
+            if (tnl_netdev) {
+                if (netdev_has_tunnel_push_pop(tnl_netdev)) {
+                    struct dp_packet *clone;
+
+                    clone = dp_packet_clone(ctx->xin->packet);
+                    dp_packet_batch_init_packet(&batch, clone);
+                    netdev_pop_header(tnl_netdev, &batch);
+                    if (!dp_packet_batch_is_empty(&batch)) {
+                        struct dp_packet *popped = batch.packets[0];
+
+                        popped->md.in_port.odp_port = *tnl_port;
+                        flow_extract(popped, &pop_flow);
+                        dp_packet_delete(popped);
+
+                        tnl_snoop_decap(ctx, xport, flow, &pop_flow);
+                    }
+                }
+                netdev_close(tnl_netdev);
             }
-
-            tnl_neigh_set(ctx->xbridge->name, &s_ip6, mac);
         }
     }
 
