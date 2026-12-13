@@ -3376,8 +3376,8 @@ bundle_update(struct ofbundle *bundle)
     LIST_FOR_EACH (port, bundle_node, &bundle->ports) {
         if (port->up.pp.config & OFPUTIL_PC_NO_FLOOD
             || netdev_get_pt_mode(port->up.netdev) == NETDEV_PT_LEGACY_L3
-            || (bundle->ofproto->stp && !stp_forward_in_state(port->stp_state))
-            || (bundle->ofproto->rstp && !rstp_forward_in_state(port->rstp_state))) {
+            || (port->stp_port && !stp_forward_in_state(port->stp_state))
+            || (port->rstp_port && !rstp_forward_in_state(port->rstp_state))) {
             bundle->floodable = false;
             break;
         }
@@ -3425,8 +3425,8 @@ bundle_add_port(struct ofbundle *bundle, ofp_port_t ofp_port,
         ovs_list_push_back(&bundle->ports, &port->bundle_node);
         if (port->up.pp.config & OFPUTIL_PC_NO_FLOOD
             || netdev_get_pt_mode(port->up.netdev) == NETDEV_PT_LEGACY_L3
-            || (bundle->ofproto->stp && !stp_forward_in_state(port->stp_state))
-            || (bundle->ofproto->rstp && !rstp_forward_in_state(port->rstp_state))) {
+            || (port->stp_port && !stp_forward_in_state(port->stp_state))
+            || (port->rstp_port && !rstp_forward_in_state(port->rstp_state))) {
             bundle->floodable = false;
         }
     }
@@ -6438,42 +6438,89 @@ ofproto_unixctl_fdb_stats_clear(struct unixctl_conn *conn, int argc,
 }
 
 static void
+ofproto_unixctl_fdb_stats_show_text(const struct ofproto_dpif *ofproto,
+                                    struct ds *ds)
+{
+    ds_put_format(ds, "Statistics for bridge \"%s\":\n", ofproto->up.name);
+    ovs_rwlock_rdlock(&ofproto->ml->rwlock);
+
+    ds_put_format(ds, "  Current/maximum MAC entries in the table: %"
+                  PRIuSIZE"/%"PRIuSIZE"\n",
+                  hmap_count(&ofproto->ml->table), ofproto->ml->max_entries);
+    ds_put_format(ds,
+                  "  Current static MAC entries in the table : %"PRIuSIZE"\n",
+                  ofproto->ml->static_entries);
+    ds_put_format(ds,
+                  "  Total number of learned MAC entries     : %"PRIu64"\n",
+                  ofproto->ml->total_learned);
+    ds_put_format(ds,
+                  "  Total number of expired MAC entries     : %"PRIu64"\n",
+                  ofproto->ml->total_expired);
+    ds_put_format(ds,
+                  "  Total number of evicted MAC entries     : %"PRIu64"\n",
+                  ofproto->ml->total_evicted);
+    ds_put_format(ds,
+                  "  Total number of port moved MAC entries  : %"PRIu64"\n",
+                  ofproto->ml->total_moved);
+
+    ovs_rwlock_unlock(&ofproto->ml->rwlock);
+}
+
+static struct json *
+ofproto_unixctl_fdb_stats_show_json(const struct ofproto_dpif *ofproto)
+{
+    struct json *entries = json_object_create();
+    struct json *events = json_object_create();
+    struct json *bridge = json_object_create();
+    struct json *json = json_object_create();
+
+    ovs_rwlock_rdlock(&ofproto->ml->rwlock);
+    json_object_put(entries, "current",
+                    json_integer_create(hmap_count(&ofproto->ml->table)));
+    json_object_put(entries, "maximum",
+                    json_integer_create(ofproto->ml->max_entries));
+    json_object_put(entries, "static",
+                    json_integer_create(ofproto->ml->static_entries));
+    json_object_put(bridge, "entries", entries);
+
+    json_object_put(events, "evicted",
+                    json_integer_create(ofproto->ml->total_evicted));
+    json_object_put(events, "expired",
+                    json_integer_create(ofproto->ml->total_expired));
+    json_object_put(events, "learned",
+                    json_integer_create(ofproto->ml->total_learned));
+    json_object_put(events, "moved",
+                    json_integer_create(ofproto->ml->total_moved));
+    json_object_put(bridge, "events", events);
+    ovs_rwlock_unlock(&ofproto->ml->rwlock);
+
+    json_object_put(json, ofproto->up.name, bridge);
+    return json;
+}
+
+static void
 ofproto_unixctl_fdb_stats_show(struct unixctl_conn *conn, int argc OVS_UNUSED,
                                const char *argv[], void *aux OVS_UNUSED)
 {
-    struct ds ds = DS_EMPTY_INITIALIZER;
     const struct ofproto_dpif *ofproto;
+
     ofproto = ofproto_dpif_lookup_by_name(argv[1]);
     if (!ofproto) {
         unixctl_command_reply_error(conn, "no such bridge");
         return;
     }
 
-    ds_put_format(&ds, "Statistics for bridge \"%s\":\n", argv[1]);
-    ovs_rwlock_rdlock(&ofproto->ml->rwlock);
+    if (unixctl_command_get_output_format(conn) == UNIXCTL_OUTPUT_FMT_JSON) {
+        struct json *json = ofproto_unixctl_fdb_stats_show_json(ofproto);
 
-    ds_put_format(&ds, "  Current/maximum MAC entries in the table: %"
-                  PRIuSIZE"/%"PRIuSIZE"\n",
-                  hmap_count(&ofproto->ml->table), ofproto->ml->max_entries);
-    ds_put_format(&ds,
-                  "  Current static MAC entries in the table : %"PRIuSIZE"\n",
-                  ofproto->ml->static_entries);
-    ds_put_format(&ds,
-                  "  Total number of learned MAC entries     : %"PRIu64"\n",
-                  ofproto->ml->total_learned);
-    ds_put_format(&ds,
-                  "  Total number of expired MAC entries     : %"PRIu64"\n",
-                  ofproto->ml->total_expired);
-    ds_put_format(&ds,
-                  "  Total number of evicted MAC entries     : %"PRIu64"\n",
-                  ofproto->ml->total_evicted);
-    ds_put_format(&ds,
-                  "  Total number of port moved MAC entries  : %"PRIu64"\n",
-                  ofproto->ml->total_moved);
+        unixctl_command_reply_json(conn, json);
+    } else {
+        struct ds ds = DS_EMPTY_INITIALIZER;
 
-    ovs_rwlock_unlock(&ofproto->ml->rwlock);
-    unixctl_command_reply(conn, ds_cstr(&ds));
-    ds_destroy(&ds);
+        ofproto_unixctl_fdb_stats_show_text(ofproto, &ds);
+        unixctl_command_reply(conn, ds_cstr(&ds));
+        ds_destroy(&ds);
+    }
 }
 
 static void

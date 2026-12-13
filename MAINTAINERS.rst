@@ -42,13 +42,13 @@ This is the current list of active Open vSwitch committers:
    * - Name
      - Email
    * - Aaron Conole
-     - aconole@redhat.com
+     - aconole@ovn.org
    * - Alin Serdean
      - aserdean@ovn.org
    * - Ansis Atteka
      - ansisatteka@gmail.com
    * - Eelco Chaudron
-     - echaudro@redhat.com
+     - echaudron@ovn.org
    * - Ian Stokes
      - istokes@ovn.org
    * - Ilya Maximets

@@ -269,10 +269,13 @@ struct dpif_offload_class {
      *
      * When zero (0) is returned, the 'flow_reference' pointer may reference
      * the flow_reference passed to the matching flow.  This can be used to
-     * support partial offloads.  The returned pointer must remain valid until
-     * the end of the next RCU grace period. */
+     * support partial offloads.  The 'alt_actions' pointer may also be set to
+     * override the flow's actions, for example because a subset of the actions
+     * was already executed in hardware.  Any pointers set must remain valid
+     * until the end of the next RCU grace period. */
     int (*netdev_hw_post_process)(const struct dpif_offload *, struct netdev *,
                                   unsigned pmd_id, struct dp_packet *,
+                                  struct offload_actions **alt_actions,
                                   void **flow_reference);
 
     /* Allows the offload provider to override the default UDP tunnel source
@@ -318,6 +321,20 @@ struct dpif_offload_class {
      * to netdev_flow_put() is no longer held by the offload provider. */
     void (*register_flow_unreference_cb)(const struct dpif_offload *,
                                          dpif_offload_flow_unreference_cb *);
+
+    /* The API below is specific to PMD (userspace) thread lifecycle handling.
+     *
+     * The lifecycle hook may be invoked multiple times for the same PMD
+     * thread.  For example, when the thread is reinitialized, this function
+     * will be called again and the previous 'ctx' value will be passed back
+     * in.  It is the provider's responsibility to decide whether it should
+     * be reused, replaced, or cleaned up before storing the new 'ctx' value.
+     *
+     * When the PMD thread is terminating, this API is called with
+     * 'exit == true'.  At that point, the provider must release any resources
+     * associated with the previously returned 'ctx'. */
+    void (*pmd_thread_lifecycle)(const struct dpif_offload *, bool exit,
+                                 unsigned core_id, int numa_id, void **ctx);
 };
 
 extern struct dpif_offload_class dpif_offload_dummy_class;

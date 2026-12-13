@@ -838,15 +838,51 @@ netdev_gtpu_pop_header(struct dp_packet *packet)
     tnl->tun_id = be32_to_be64(get_16aligned_be32(&gtph->teid));
 
     if (tnl->gtpu_msgtype == GTPU_MSGTYPE_GPDU) {
-        struct ip_header *ip;
+        size_t l4_size = dp_packet_l4_size(packet);
+        const uint8_t *l4 = dp_packet_l4(packet);
+        const struct ip_header *ip;
 
-        if (gtph->md.flags & GTPU_S_MASK) {
-            gtpu_hlen = GTPU_HLEN + sizeof(struct gtpuhdr_opt);
-        } else {
-            gtpu_hlen = GTPU_HLEN;
+        /* The optional field is present if any of the E, S or PN flags is
+         * set, not only S. */
+        gtpu_hlen = GTPU_HLEN;
+        if (gtph->md.flags & (GTPU_E_MASK | GTPU_S_MASK | GTPU_PN_MASK)) {
+            gtpu_hlen += sizeof(struct gtpuhdr_opt);
         }
-        ip = ALIGNED_CAST(struct ip_header *, (char *)gtph + gtpu_hlen);
+        if (gtpu_hlen > l4_size) {
+            goto err;
+        }
 
+        /* Skip the extension headers, e.g. the PDU Session Container used
+         * on the 5G N3 interface.  Each one has its length, in 4-octet
+         * units, in its first octet, and the type of the next one in its
+         * last octet. */
+        if (gtph->md.flags & GTPU_E_MASK) {
+            uint8_t next = l4[GTPU_HLEN + offsetof(struct gtpuhdr_opt,
+                                                   next_ext_type)];
+
+            while (next) {
+                unsigned int ext_len;
+
+                if (gtpu_hlen >= l4_size) {
+                    goto err;
+                }
+                ext_len = l4[gtpu_hlen] * 4;
+                if (!ext_len || ext_len > l4_size - gtpu_hlen) {
+                    goto err;
+                }
+                gtpu_hlen += ext_len;
+                next = l4[gtpu_hlen - 1];
+            }
+        }
+
+        if (gtpu_hlen == l4_size) {
+            /* G-PDU without a payload.  Keep the original packet, as for
+             * the other messages below. */
+            packet->packet_type = htonl(PT_ETH);
+            return packet;
+        }
+
+        ip = ALIGNED_CAST(const struct ip_header *, l4 + gtpu_hlen);
         if (IP_VER(ip->ip_ihl_ver) == 4) {
             packet->packet_type = htonl(PT_IPV4);
         } else if (IP_VER(ip->ip_ihl_ver) == 6) {

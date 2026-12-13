@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from string import Template
 
@@ -75,6 +76,13 @@ xfrm = None
 command_timeout = None
 RECONCILIATION_INTERVAL = 15  # seconds
 TIMEOUT_EXPIRED = 137  # Exit code for a SIGKILL (128 + 9).
+
+
+def is_safe_string(s):
+    """Checks that a value written into ipsec configuration can't escape its
+    line.  Quotes are not allowed, since strongSwan allows multi-line quoted
+    strings."""
+    return s.isprintable() and '"' not in s
 
 
 def run_command(args, description=None,
@@ -642,7 +650,7 @@ conn prevent_unencrypted_vxlan
         self.conf_file = None
 
     def clear_tunnel_state(self, tunnel):
-        if tunnel.conf["remote_cert"]:
+        if tunnel.conf["remote_cert"] and tunnel.conf["remote_name"]:
             name = self.CERT_PREFIX + tunnel.conf["remote_name"]
             self._nss_delete_cert(name)
 
@@ -948,9 +956,12 @@ conn prevent_unencrypted_vxlan
         Returns False if the 'cert' is not in the database in the end,
         True otherwise."""
 
-        certs = set()
-        with open(cert) as f:
-            certs = self._pem_get_certs(f.read())
+        try:
+            with open(cert) as f:
+                certs = self._pem_get_certs(f.read())
+        except (OSError, ValueError) as e:
+            vlog.warn("Failed to read certificate %s: %s" % (cert, e))
+            return False
 
         while True:
             current = self._nss_get_cert(name)
@@ -1002,23 +1013,24 @@ conn prevent_unencrypted_vxlan
             # key must be the same as well.
             return
 
-        # Avoid deleting other files
-        path = os.path.abspath('/tmp/%s.p12' % name)
-        if not path.startswith('/tmp/'):
+        if '/' in name:
             vlog.err("Illegal certificate name '%s'!" % name)
             return
 
-        if run_command(['openssl', 'pkcs12', '-export',
-                       '-in', cert, '-inkey', key,
-                       '-out', path, '-name', name,
-                       '-passout', 'pass:'],
-                       "create p12 file from pem files")[0]:
-            return
+        # Use a private directory, so concurrent instances or other users
+        # can't interfere with the file.
+        with tempfile.TemporaryDirectory(prefix="ovs-monitor-ipsec-") as d:
+            path = os.path.join(d, '%s.p12' % name)
+            if run_command(['openssl', 'pkcs12', '-export',
+                           '-in', cert, '-inkey', key,
+                           '-out', path, '-name', name,
+                           '-passout', 'pass:'],
+                           "create p12 file from pem files")[0]:
+                return
 
-        # Load p12 file to the database
-        run_command(['pk12util', '-i', path, '-d', self.IPSEC_D, '-W', ''],
-                    "load p12 file to the NSS database")
-        os.remove(path)
+            # Load p12 file to the database.
+            run_command(['pk12util', '-i', path, '-d', self.IPSEC_D, '-W', ''],
+                        "load p12 file to the NSS database")
 
     def _nss_delete_cert_and_key(self, name):
         # Delete certificate and private key
@@ -1060,6 +1072,34 @@ class IPsecTunnel(object):
         self.status = {}
         self.update_conf(row)
 
+    def parse_custom_options(self, options):
+        result = {}
+
+        charset = re.compile(r'[a-z0-9_\-]+')
+        not_allowed = ("updown", "also")
+
+        for key, value in options.items():
+            if not key.startswith("ipsec_"):
+                continue
+
+            k = key[len("ipsec_"):].lower()
+
+            if any(s in k for s in not_allowed):
+                vlog.warn("Custom option %r is not allowed." % k)
+                continue
+
+            if not charset.fullmatch(k):
+                vlog.warn("Invalid custom option name: %r" % k)
+                continue
+
+            if not is_safe_string(value):
+                vlog.warn("Invalid value for custom option %r: %r" %
+                          (k, value))
+                continue
+
+            result[k] = value
+        return result
+
     def update_conf(self, row):
         """This function updates IPsec tunnel configuration by using 'row'
         from OVSDB interface table.  If configuration was actually changed
@@ -1088,12 +1128,8 @@ class IPsecTunnel(object):
             "remote_name": remote_name,
             "local_name": monitor.conf["pki"]["local_name"],
             "psk": options.get("psk"),
-            "custom_options": {}}
-
-        # add custom ipsec options to the connection
-        for key, value in options.items():
-            if key.startswith("ipsec_"):
-                new_conf["custom_options"][key[len("ipsec_"):]] = value
+            "custom_options": self.parse_custom_options(options),
+        }
 
         if self.conf != new_conf:
             # Configuration was updated in OVSDB.  Validate it and figure
@@ -1179,6 +1215,14 @@ class IPsecTunnel(object):
 
         if not self.conf["remote_ip"]:
             self.invalid_reason = ": 'remote_ip' is not set"
+            return False
+
+        # These values are written into ipsec.conf and ipsec.secrets.
+        if any(v and not is_safe_string(v)
+               for v in (self.name, self.conf["local_ip"],
+                         self.conf["remote_ip"], self.conf["remote_name"],
+                         self.conf["psk"], self.conf["remote_cert"])):
+            self.invalid_reason = ": invalid characters"
             return False
 
         if self.conf["psk"]:
@@ -1318,6 +1362,10 @@ class IPsecMonitor(object):
                 is_valid = True
         elif not pki[0] and not pki[1] and not pki[2]:
             is_valid = True
+
+        if any(v and not is_safe_string(v) for v in pki + [skb_mark]):
+            vlog.warn("Invalid characters in the IPsec configuration.")
+            return
 
         if not is_valid:
             vlog.warn("The cert and key configuration is not valid. "

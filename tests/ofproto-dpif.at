@@ -51,6 +51,52 @@ AT_CHECK([ovs-appctl revalidator/wait])
 OVS_VSWITCHD_STOP
 AT_CLEANUP
 
+AT_SETUP([ofproto-dpif - upcall/show JSON output])
+OVS_VSWITCHD_START([], [], [=override])
+
+dnl Use one revalidator thread for deterministic output.
+AT_CHECK([ovs-vsctl set open_vswitch . other_config:n-revalidator-threads=1])
+OVS_WAIT_UNTIL_EQUAL([ovs-appctl upcall/show | grep -c '(keys'], [1])
+
+dnl Add a second datapath to check the output with multiple datapaths.
+dnl Wait for both revalidators to be initialized, i.e. to have a non-zero ID.
+AT_CHECK([ovs-vsctl add-br br1 -- set bridge br1 datapath-type=netdev])
+OVS_WAIT_UNTIL_EQUAL([ovs-appctl upcall/show | \
+                       grep -c '^  [[1-9]][[0-9]]*: (keys'], [2])
+
+AT_CHECK([ovs-appctl --format json --pretty upcall/show | \
+          sed -e 's/: [[0-9]][[0-9]]*/: <cleared>/g'      \
+              -e 's/"[[0-9]][[0-9]]*": {/"<revalidator>": {/g'], [0], [dnl
+{
+  "dummy@ovs-dummy": {
+    "dump-duration-ms": <cleared>,
+    "flows": {
+      "average": <cleared>,
+      "current": <cleared>,
+      "limit": <cleared>,
+      "maximum": <cleared>,
+      "offloaded": <cleared>},
+    "revalidators": {
+      "<revalidator>": {
+        "keys": <cleared>}},
+    "ufid-enabled": true},
+  "netdev@ovs-netdev": {
+    "dump-duration-ms": <cleared>,
+    "flows": {
+      "average": <cleared>,
+      "current": <cleared>,
+      "limit": <cleared>,
+      "maximum": <cleared>,
+      "offloaded": <cleared>},
+    "revalidators": {
+      "<revalidator>": {
+        "keys": <cleared>}},
+    "ufid-enabled": true}}
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
 AT_SETUP([ofproto-dpif - lldp revalidator event(REV_RECONFIGURE)])
 OVS_VSWITCHD_START(
     [add-port br0 p1 -- set interface p1 ofport_request=1 type=dummy]
@@ -1195,6 +1241,47 @@ done
 
 AT_CHECK([ovs-appctl dpctl/dump-flows | sort | strip_ufid | strip_used | check_dpflow_stats 5 2 dp_hash], [0], [dnl
 recirc_id(0),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(frag=no), packets:15, bytes:1590, used:0.0s, actions:hash(sym_l4(0)),recirc(0x1)
+n_flows=ok n_buckets=ok
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - symmetric dp_hash includes UDP ports])
+
+OVS_VSWITCHD_START
+add_of_ports br0 1 10 11
+
+AT_CHECK([ovs-ofctl -O OpenFlow12 add-group br0 \
+    'group_id=1234,type=select,bucket=output:10,bucket=output:11'])
+AT_CHECK([ovs-ofctl -O OpenFlow12 add-flow br0 'udp actions=group:1234'])
+
+m4_define([UDP_SYM_FWD], [m4_join([,], [in_port(1)],
+  [eth(src=50:54:00:00:00:01,dst=50:54:00:00:00:02),eth_type(0x0800)],
+  [ipv4(src=192.0.2.1,dst=198.51.100.1,proto=17,tos=0,ttl=64,frag=no)])])
+m4_define([UDP_SYM_REV], [m4_join([,], [in_port(1)],
+  [eth(src=50:54:00:00:00:02,dst=50:54:00:00:00:01),eth_type(0x0800)],
+  [ipv4(src=198.51.100.1,dst=192.0.2.1,proto=17,tos=0,ttl=64,frag=no)])])
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 \
+    'UDP_SYM_FWD,udp(src=10000,dst=4789)'])
+AT_CHECK([ovs-appctl dpctl/dump-flows | grep -c 'dp_hash'], [0], [1
+])
+
+dnl The reversed tuple must reuse the same recirculated flow.
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 \
+    'UDP_SYM_REV,udp(src=4789,dst=10000)'])
+AT_CHECK([ovs-appctl dpctl/dump-flows | grep -c 'dp_hash'], [0], [1
+])
+
+dnl Varying just the UDP source port should use both select-group buckets.
+for port in $(seq 10001 10016); do
+    AT_CHECK([ovs-appctl netdev-dummy/receive p1 \
+        "UDP_SYM_FWD,udp(src=$port,dst=4789)"])
+done
+AT_CHECK([ovs-appctl dpctl/dump-flows | strip_ufid | strip_used], [0], [stdout])
+AT_CHECK([cat stdout | check_dpflow_stats 2 2 dp_hash], [0], [dnl
+recirc_id(0),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=17,frag=no), packets:17, bytes:1802, used:0.0s, actions:hash(sym_l4(0)),recirc(0x1)
 n_flows=ok n_buckets=ok
 ])
 
@@ -5536,35 +5623,40 @@ table=2 tcp actions=3
 AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
 
 dnl Test frag expiry.
-AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 0014 0001 8192 40 06 3316 ac11370d ac11370b"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 0015 0001 8192 40 06 3315 ac11370d ac11370b 00"])
 ovs-appctl time/warp 10000
-AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 0014 0001 8192 40 06 3316 ac11370d ac11370b"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 0015 0001 8192 40 06 3315 ac11370d ac11370b 00"])
 
 dnl Test that no packets flow.
-AT_CHECK([ovs-appctl dpctl/dump-flows filter=in_port\(90\) | sed s'/recirc(.*)/recirc(X)/'], [0], [dnl
+AT_CHECK([ovs-appctl dpctl/dump-flows filter=in_port\(90\) | strip_recirc | sort], [0], [dnl
 flow-dump from the main thread:
-recirc_id(0),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0, used:never, actions:ct(commit,zone=10),recirc(X)
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0, used:never, actions:ct(commit,zone=10),recirc(<recirc>)
 ])
 
 dnl Expire second frag.
 ovs-appctl time/warp 10000
 
 dnl Test frag purge
-AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 0014 0002 8192 40 06 3315 ac11370d ac11370b"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 0015 0002 8192 40 06 3314 ac11370d ac11370b 00"])
 ovs-appctl time/warp 33000
-AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 0014 0003 8192 40 06 3314 ac11370d ac11370b"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 0015 0003 8192 40 06 3313 ac11370d ac11370b 00"])
 
 dnl Test that no packets flow.
-AT_CHECK([ovs-appctl dpctl/dump-flows filter=in_port\(90\) | sed s'/recirc(.*)/recirc(X)/'], [0], [dnl
+AT_CHECK([ovs-appctl dpctl/dump-flows filter=in_port\(90\) | strip_recirc | sort], [0], [dnl
 flow-dump from the main thread:
-recirc_id(0),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0, used:never, actions:ct(commit,zone=10),recirc(X)
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0, used:never, actions:ct(commit,zone=10),recirc(<recirc>)
 ])
 
 dnl Purge second frag
 ovs-appctl time/warp 33000
 
-dnl Make sure all four packets are counted properly in the coverage.
-AT_CHECK([ovs-appctl coverage/show | grep -c "^ipf.*total: 2"], [0], [2
+dnl Make sure expiry and purge counters reflect the packets sent.  The
+dnl duplicate second fragment is dropped on its own, so its list still expires.
+AT_CHECK([ovs-appctl coverage/show \
+| grep -c "ipf_stuck_frag_list_expired.*total: 1"], [0], [1
+])
+AT_CHECK([ovs-appctl coverage/show \
+| grep -c "ipf_stuck_frag_list_purged.*total: 2"], [0], [1
 ])
 
 zero1208=$(printf '%0*d' 2416 0)
@@ -5575,12 +5667,12 @@ $zero1208"])
 AT_CHECK([ovs-appctl netdev-dummy/receive p90 "0021853763af 0026b98cb0f9 0800 4500 04c4 0002 0096 40 06 af61 ac11370d ac11370b dnl
 $zero1208"])
 
-AT_CHECK([ovs-appctl dpctl/dump-flows | sed 's/recirc[[^)]]*)/recirc()/g' | strip_used | sort], [0], [dnl
+AT_CHECK([ovs-appctl dpctl/dump-flows | strip_recirc | strip_used | sort], [0], [dnl
 flow-dump from the main thread:
-recirc(),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=first), packets:0, bytes:0, used:never, actions:ct(commit,zone=10),recirc()
-recirc(),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0, used:never, actions:ct(commit,zone=10),recirc()
-recirc(),in_port(90),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=first), packets:0, bytes:0, used:never, actions:2
-recirc(),in_port(90),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=later), packets:0, bytes:0, used:never, actions:2
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=first), packets:0, bytes:0, used:never, actions:ct(commit,zone=10),recirc(<recirc>)
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0, used:never, actions:ct(commit,zone=10),recirc(<recirc>)
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=first), packets:0, bytes:0, used:never, actions:2
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=later), packets:0, bytes:0, used:never, actions:2
 ])
 
 dnl Clear ipf state.
@@ -5620,18 +5712,18 @@ $zero1208"])
 AT_CHECK([ovs-appctl netdev-dummy/receive p1 "0021853763af 0026b98cb0f9 0800 4500 04c4 0002 0096 40 06 af61 ac11370d ac11370b dnl
 $zero1208"])
 
-AT_CHECK([ovs-appctl dpctl/dump-flows | sed 's/recirc[[^)]]*)/recirc()/g' | sed 's/used.*, / /' | sort], [0], [dnl
+AT_CHECK([ovs-appctl dpctl/dump-flows | strip_recirc | sed 's/used.*, / /' | sort], [0], [dnl
 flow-dump from the main thread:
-recirc(),in_port(1),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0,  actions:ct(commit,zone=20),recirc()
-recirc(),in_port(1),packet_type(ns=0,id=0),eth(src=11:11:11:11:11:11),eth_type(0x0800),ipv4(src=1.1.1.1/248.0.0.0,proto=6,frag=first), packets:0, bytes:0,  actions:ct(commit,zone=20),recirc()
-recirc(),in_port(1),packet_type(ns=0,id=0),eth(src=11:11:11:11:11:11),eth_type(0x0800),ipv4(src=1.1.1.1/248.0.0.0,proto=6,frag=later), packets:61, bytes:29198,  actions:ct(commit,zone=20),recirc()
-recirc(),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=first), packets:0, bytes:0,  actions:3
-recirc(),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=later), packets:61, bytes:29198,  actions:3
-recirc(),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0,  actions:ct(commit,zone=10),recirc()
-recirc(),in_port(90),packet_type(ns=0,id=0),eth(src=22:22:22:22:22:22),eth_type(0x0800),ipv4(src=2.2.2.2/248.0.0.0,proto=6,frag=first), packets:0, bytes:0,  actions:ct(commit,zone=10),recirc()
-recirc(),in_port(90),packet_type(ns=0,id=0),eth(src=22:22:22:22:22:22),eth_type(0x0800),ipv4(src=2.2.2.2/248.0.0.0,proto=6,frag=later), packets:61, bytes:29198,  actions:ct(commit,zone=10),recirc()
-recirc(),in_port(90),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=first), packets:0, bytes:0,  actions:2
-recirc(),in_port(90),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=later), packets:61, bytes:29198,  actions:2
+recirc_id(<recirc>),in_port(1),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0,  actions:ct(commit,zone=20),recirc(<recirc>)
+recirc_id(<recirc>),in_port(1),packet_type(ns=0,id=0),eth(src=11:11:11:11:11:11),eth_type(0x0800),ipv4(src=1.1.1.1/248.0.0.0,proto=6,frag=first), packets:0, bytes:0,  actions:ct(commit,zone=20),recirc(<recirc>)
+recirc_id(<recirc>),in_port(1),packet_type(ns=0,id=0),eth(src=11:11:11:11:11:11),eth_type(0x0800),ipv4(src=1.1.1.1/248.0.0.0,proto=6,frag=later), packets:61, bytes:29198,  actions:ct(commit,zone=20),recirc(<recirc>)
+recirc_id(<recirc>),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=first), packets:0, bytes:0,  actions:3
+recirc_id(<recirc>),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=later), packets:61, bytes:29198,  actions:3
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth(src=00:26:b9:8c:b0:f9),eth_type(0x0800),ipv4(src=172.17.55.13/128.0.0.0,proto=6,frag=later), packets:0, bytes:0,  actions:ct(commit,zone=10),recirc(<recirc>)
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth(src=22:22:22:22:22:22),eth_type(0x0800),ipv4(src=2.2.2.2/248.0.0.0,proto=6,frag=first), packets:0, bytes:0,  actions:ct(commit,zone=10),recirc(<recirc>)
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth(src=22:22:22:22:22:22),eth_type(0x0800),ipv4(src=2.2.2.2/248.0.0.0,proto=6,frag=later), packets:61, bytes:29198,  actions:ct(commit,zone=10),recirc(<recirc>)
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=first), packets:0, bytes:0,  actions:2
+recirc_id(<recirc>),in_port(90),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=later), packets:61, bytes:29198,  actions:2
 ])
 
 OVS_VSWITCHD_STOP
@@ -5665,6 +5757,526 @@ CHECK_COVERAGE([dpif_netdev_output_grow_queues], [0])
 AT_CHECK([ovs-appctl netdev-dummy/receive p1 "$(cat p1_62)"])
 OVS_CHECK_BATCH_GROW([2])
 CHECK_COVERAGE([dpif_netdev_output_grow_queues], [1])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - fragment handling - drop duplicate fragment])
+OVS_VSWITCHD_START
+add_of_ports --pcap br0 1 90
+
+AT_DATA([flows.txt], [dnl
+table=0 in_port=90,ip actions=ct(commit),output:1
+])
+AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
+
+dnl Send the same fragment twice.  It is a last fragment (MF=0) at offset 400,
+dnl so it bypasses the minimum fragment size check and is admitted, yet it
+dnl cannot complete reassembly on its own (bytes 0..399 are missing).  The
+dnl second copy is an exact duplicate: per RFC 8200 it is dropped on its own
+dnl while the first fragment is kept for later reassembly, rather than being
+dnl marked CT invalid and returned to the datapath, so it is never forwarded.
+dnl
+dnl Last fragment carrying bytes 400..799 (MF clear).
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 420
+dnl       Identification: 0x0020 (32)
+dnl       000. .... = Flags: 0x0 (Last fragment)
+dnl       ...0 0000 0011 0010 = Fragment Offset: 400
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x62f3
+dnl   Data (400 bytes)
+eth="50 54 00 00 00 0a 50 54 00 00 00 09 08 00"
+ip="45 00 01 a4 00 20 00 32 40 11 62 f3"
+addrs="0a 01 01 01 0a 01 01 02"
+data=$(printf '%0*d' 800 0)
+packet="${eth}${ip}${addrs}${data}"
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v4 frags accepted:|v4 frags duplicate:'], [], [dnl
+        num frag: 1
+        v4 frags accepted: 1
+        v4 frags duplicate: 1
+])
+
+dnl The duplicate fragment is dropped, not marked invalid and forwarded, so
+dnl nothing must be transmitted on the output port.
+AT_CHECK([test 0 = `ovs-ofctl parse-pcap p1-tx.pcap | wc -l`])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - fragment handling - reject oversized fragment])
+OVS_VSWITCHD_START
+add_of_ports br0 1 90
+
+AT_DATA([flows.txt], [dnl
+table=0 in_port=90,ip actions=ct(commit),output:1
+])
+AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
+
+dnl Last fragment at offset 65528 carrying 28 data bytes: its end offset
+dnl (65555) exceeds the maximum packet size and, truncated to 16 bits,
+dnl wraps to 19. It must not be admitted for reassembly.
+dnl IPv4 Packet content:
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 48
+dnl       Identification: 0x0001 (1)
+dnl       000. .... = Flags: 0x0
+dnl           0... .... = Reserved bit: Not set
+dnl           .0.. .... = Don't fragment: Not set
+dnl           ..0. .... = More fragments: Not set
+dnl       ...1 1111 1111 1111 = Fragment Offset: 65528
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x44b9
+dnl   Data (28 bytes)
+eth="50 54 00 00 00 0a 50 54 00 00 00 09 08 00"
+ip="45 00 00 30 00 01 1f ff 40 11 44 b9 0a 01 01 01 0a 01 01 02"
+data="00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b"
+packet="${eth} ${ip} ${data}"
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v4 frags accepted:|v4 frags too large:'], [], [dnl
+        num frag: 0
+        v4 frags accepted: 0
+        v4 frags too large: 1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - fragment handling - reject overlapped fragment])
+OVS_VSWITCHD_START
+add_of_ports br0 1 90
+
+AT_DATA([flows.txt], [dnl
+table=0 in_port=90,ip actions=ct(commit),output:1
+])
+AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
+
+dnl The minimum fragment size is clamped to 400 bytes, so both fragments must
+dnl be at least that large to be admitted for reassembly.
+AT_CHECK([ovs-appctl dpctl/ipf-set-min-frag v4 400], [], [dnl
+setting minimum fragment size successful
+])
+
+dnl First admit a fragment carrying bytes 400..799, then send a new fragment
+dnl covering bytes 0..1199 that fully contains the previously admitted range.
+dnl The overlap causes the entire fragment list to be dropped (RFC 5722 /
+dnl RFC 8200), so no fragments remain tracked afterwards.
+dnl
+dnl Packet 1 (admitted).  Middle fragment carrying bytes 400..799 (MF set).
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 420
+dnl       Identification: 0x0020 (32)
+dnl       001. .... = Flags: 0x1 (More fragments)
+dnl       ...0 0000 0011 0010 = Fragment Offset: 400
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x42f3
+dnl   Data (400 bytes)
+eth="50 54 00 00 00 0a 50 54 00 00 00 09 08 00"
+ip1="45 00 01 a4 00 20 20 32 40 11 42 f3"
+addrs="0a 01 01 01 0a 01 01 02"
+data1=$(printf '%0*d' 800 0)
+packet1="${eth}${ip1}${addrs}${data1}"
+
+dnl Packet 2 (rejected as overlap).  First fragment carrying bytes 0..1199
+dnl (MF set), fully containing packet 1's byte range.
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 1220
+dnl       Identification: 0x0020 (32)
+dnl       001. .... = Flags: 0x1 (More fragments)
+dnl       ...0 0000 0000 0000 = Fragment Offset: 0
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x4005
+dnl   Data (1200 bytes)
+ip2="45 00 04 c4 00 20 20 00 40 11 40 05"
+data2=$(printf '%0*d' 2400 0)
+packet2="${eth}${ip2}${addrs}${data2}"
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet1"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet2"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v4 frags accepted:|v4 frags completed:|v4 frags overlapped:|v4 frags discarded:'], [], [dnl
+        num frag: 0
+        v4 frags accepted: 1
+        v4 frags completed: 0
+        v4 frags overlapped: 1
+        v4 frags discarded: 1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - fragment handling - reject fragment beyond last])
+OVS_VSWITCHD_START
+add_of_ports br0 1 90
+
+AT_DATA([flows.txt], [dnl
+table=0 in_port=90,ip actions=ct(commit),output:1
+])
+AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
+
+dnl The minimum fragment size is clamped to 400 bytes, so a non-last fragment
+dnl must be at least that large to be admitted for reassembly.
+AT_CHECK([ovs-appctl dpctl/ipf-set-min-frag v4 400], [], [dnl
+setting minimum fragment size successful
+])
+
+dnl First admit a last (MF=0) fragment carrying bytes 400..799, then reject a
+dnl new fragment carrying bytes 800..1199, whose data lies entirely beyond the
+dnl end of the last fragment and so must not be reassembled.
+dnl
+dnl Packet 1 (admitted).  Last fragment carrying bytes 400..799 (MF clear).
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 420
+dnl       Identification: 0x0020 (32)
+dnl       000. .... = Flags: 0x0 (Last fragment)
+dnl       ...0 0000 0011 0010 = Fragment Offset: 400
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x62f3
+dnl   Data (400 bytes)
+eth="50 54 00 00 00 0a 50 54 00 00 00 09 08 00"
+ip1="45 00 01 a4 00 20 00 32 40 11 62 f3"
+addrs="0a 01 01 01 0a 01 01 02"
+data1=$(printf '%0*d' 800 0)
+packet1="${eth}${ip1}${addrs}${data1}"
+
+dnl Packet 2 (rejected as beyond last).  Fragment carrying bytes 800..1199
+dnl (MF set), starting past packet 1's last-fragment end.
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 420
+dnl       Identification: 0x0020 (32)
+dnl       001. .... = Flags: 0x1 (More fragments)
+dnl       ...0 0000 0110 0100 = Fragment Offset: 800
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x42c1
+dnl   Data (400 bytes)
+ip2="45 00 01 a4 00 20 20 64 40 11 42 c1"
+data2=$(printf '%0*d' 800 0)
+packet2="${eth}${ip2}${addrs}${data2}"
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet1"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet2"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v4 frags accepted:|v4 frags completed:|v4 frags beyond last:'], [], [dnl
+        num frag: 1
+        v4 frags accepted: 1
+        v4 frags completed: 0
+        v4 frags beyond last: 1
+])
+
+dnl The rejected fragment left the last (MF=0) fragment queued.  Send the
+dnl missing first fragment, bytes 0..399 (MF set), and confirm the retained
+dnl list reassembles.
+dnl
+dnl Packet 3 (admitted).  First fragment carrying bytes 0..399 (MF set).
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 420
+dnl       Identification: 0x0020 (32)
+dnl       001. .... = Flags: 0x1 (More fragments)
+dnl       ...0 0000 0000 0000 = Fragment Offset: 0
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x4325
+dnl   Data (400 bytes)
+ip3="45 00 01 a4 00 20 20 00 40 11 43 25"
+data3=$(printf '%0*d' 800 0)
+packet3="${eth}${ip3}${addrs}${data3}"
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet3"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v4 frags accepted:|v4 frags completed:|v4 frags beyond last:'], [], [dnl
+        num frag: 0
+        v4 frags accepted: 2
+        v4 frags completed: 2
+        v4 frags beyond last: 1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - fragment handling - reject fragment beyond last, last seen second])
+OVS_VSWITCHD_START
+add_of_ports br0 1 90
+
+AT_DATA([flows.txt], [dnl
+table=0 in_port=90,ip actions=ct(commit),output:1
+])
+AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
+
+AT_CHECK([ovs-appctl dpctl/ipf-set-min-frag v4 400], [], [dnl
+setting minimum fragment size successful
+])
+
+dnl First admit a non-last fragment carrying bytes 800..1199 (MF set), then
+dnl reject a last (MF=0) fragment carrying bytes 400..799, whose end lies
+dnl before the already queued fragment and so leaves data beyond the last.
+eth="50 54 00 00 00 0a 50 54 00 00 00 09 08 00"
+addrs="0a 01 01 01 0a 01 01 02"
+
+dnl Packet 1 (admitted).  Fragment carrying bytes 800..1199 (MF set).
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 420
+dnl       Identification: 0x0020 (32)
+dnl       001. .... = Flags: 0x1 (More fragments)
+dnl       ...0 0000 0110 0100 = Fragment Offset: 800
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x42c1
+dnl   Data (400 bytes)
+ip1="45 00 01 a4 00 20 20 64 40 11 42 c1"
+data1=$(printf '%0*d' 800 0)
+packet1="${eth}${ip1}${addrs}${data1}"
+
+dnl Packet 2 (rejected as beyond last).  Last fragment carrying bytes
+dnl 400..799 (MF clear), ending before packet 1.
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv4 (0x0800)
+dnl   Internet Protocol Version 4, Src: 10.1.1.1, Dst: 10.1.1.2
+dnl       0100 .... = Version: 4
+dnl       .... 0101 = Header Length: 20 bytes (5)
+dnl       Differentiated Services Field: 0x00 (DSCP: CS0, ECN: Not-ECT)
+dnl       Total Length: 420
+dnl       Identification: 0x0020 (32)
+dnl       000. .... = Flags: 0x0 (Last fragment)
+dnl       ...0 0000 0011 0010 = Fragment Offset: 400
+dnl       Time to Live: 64
+dnl       Protocol: UDP (17)
+dnl       Header Checksum: 0x62f3
+dnl   Data (400 bytes)
+ip2="45 00 01 a4 00 20 00 32 40 11 62 f3"
+data2=$(printf '%0*d' 800 0)
+packet2="${eth}${ip2}${addrs}${data2}"
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet1"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet2"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v4 frags accepted:|v4 frags completed:|v4 frags beyond last:'], [], [dnl
+        num frag: 1
+        v4 frags accepted: 1
+        v4 frags completed: 0
+        v4 frags beyond last: 1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - fragment handling - reject fragment beyond last - IPv6])
+OVS_VSWITCHD_START
+add_of_ports br0 1 90
+
+AT_DATA([flows.txt], [dnl
+table=0 in_port=90,ipv6 actions=ct(commit),output:1
+])
+AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
+
+AT_CHECK([ovs-appctl dpctl/ipf-set-min-frag v6 400], [], [dnl
+setting minimum fragment size successful
+])
+
+dnl First admit a last fragment carrying bytes 400..799 (M clear), then reject
+dnl a new fragment carrying bytes 800..1199 (M set), whose data lies beyond the
+dnl end of the last fragment.  The IPv6 fragment header holds the next header
+dnl (UDP), the fragment offset in 8-byte units with the M flag, and the
+dnl identification.
+dnl   Ethernet II, Src: 50:54:00:00:00:09, Dst: 50:54:00:00:00:0a
+dnl       Type: IPv6 (0x86dd)
+dnl   Internet Protocol Version 6, Src: 2001:db8::1, Dst: 2001:db8::2
+dnl       0110 .... = Version: 6
+dnl       Payload Length: 408
+dnl       Next Header: Fragment Header for IPv6 (44)
+dnl       Hop Limit: 64
+eth="50 54 00 00 00 0a 50 54 00 00 00 09 86 dd"
+ip6="60 00 00 00 01 98 2c 40 dnl
+20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 01 dnl
+20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 02"
+
+dnl Packet 1 (admitted).  Last fragment carrying bytes 400..799 (M clear).
+dnl   Fragment Header for IPv6
+dnl       Next Header: UDP (17)
+dnl       Reserved: 0x00
+dnl       0000 0001 1001 0... = Offset: 400 (0x190)
+dnl       .... .... .... .000 = Reserved bits / M flag: 0 (last fragment)
+dnl       Identification: 0x00000020
+dnl   Data (400 bytes)
+frag1="11 00 01 90 00 00 00 20"
+data1=$(printf '%0*d' 800 0)
+packet1="${eth}${ip6}${frag1}${data1}"
+
+dnl Packet 2 (rejected as beyond last).  Fragment carrying bytes 800..1199
+dnl (M set), starting past packet 1's last-fragment end.
+dnl   Fragment Header for IPv6
+dnl       Next Header: UDP (17)
+dnl       Reserved: 0x00
+dnl       0000 0011 0010 0... = Offset: 800 (0x320)
+dnl       .... .... .... .001 = More Fragments: 1
+dnl       Identification: 0x00000020
+dnl   Data (400 bytes)
+frag2="11 00 03 21 00 00 00 20"
+data2=$(printf '%0*d' 800 0)
+packet2="${eth}${ip6}${frag2}${data2}"
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet1"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "$packet2"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v6 frags accepted:|v6 frags completed:|v6 frags beyond last:'], [], [dnl
+        num frag: 1
+        v6 frags accepted: 1
+        v6 frags completed: 0
+        v6 frags beyond last: 1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+dnl IPF_DUP_FRAG(FLAGS_OFFSET, CSUM)
+dnl
+dnl Expands to an IPv4 UDP fragment 10.1.1.1 -> 10.1.1.2, ID 0x0021, total
+dnl length 420 (400 zero data bytes), with the given 16-bit flags/fragment
+dnl offset field and header checksum, both in hex.
+m4_define([IPF_DUP_FRAG],
+  [50540000000a5054000000090800450001a40021$1[]4011$2[]0a0101010a010102[]dnl
+m4_for([i], [1], [400], [1], [00])])
+
+AT_SETUP([ofproto-dpif - fragment handling - last duplicate of middle fragment])
+OVS_VSWITCHD_START
+add_of_ports --pcap br0 1 90
+
+AT_DATA([flows.txt], [dnl
+table=0 in_port=90,ip actions=ct(commit),output:1
+])
+AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
+
+AT_CHECK([ovs-appctl dpctl/ipf-set-min-frag v4 400], [], [dnl
+setting minimum fragment size successful
+])
+
+dnl Bytes 0..399, MF set.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([2000], [4324])"])
+dnl Bytes 400..799, MF set.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([2032], [42f2])"])
+dnl Bytes 800..1199, MF set.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([2064], [42c0])"])
+dnl Bytes 400..799, MF clear: duplicate of the middle fragment.  Queued data
+dnl lies past it, so it is dropped without marking the stored copy as last.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([0032], [62f2])"])
+dnl Bytes 1200..1599, MF clear: the real last fragment, completes the datagram.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([0096], [628e])"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v4 frags accepted:|v4 frags completed:|v4 frags duplicate:|v4 frags beyond last:'], [], [dnl
+        num frag: 0
+        v4 frags accepted: 4
+        v4 frags completed: 4
+        v4 frags duplicate: 1
+        v4 frags beyond last: 0
+])
+
+dnl The four original fragments are forwarded in offset order.
+AT_CHECK([ovs-pcap p1-tx.pcap], [0], [dnl
+IPF_DUP_FRAG([2000], [4324])
+IPF_DUP_FRAG([2032], [42f2])
+IPF_DUP_FRAG([2064], [42c0])
+IPF_DUP_FRAG([0096], [628e])
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - fragment handling - last fragment arrives as duplicate])
+OVS_VSWITCHD_START
+add_of_ports --pcap br0 1 90
+
+AT_DATA([flows.txt], [dnl
+table=0 in_port=90,ip actions=ct(commit),output:1
+])
+AT_CHECK([ovs-ofctl -O OpenFlow11 replace-flows br0 flows.txt])
+
+AT_CHECK([ovs-appctl dpctl/ipf-set-min-frag v4 400], [], [dnl
+setting minimum fragment size successful
+])
+
+dnl Bytes 0..399, MF set.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([2000], [4324])"])
+dnl Bytes 400..799, MF set.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([2032], [42f2])"])
+dnl Bytes 400..799, MF clear: exact duplicate of the stored fragment.  It is
+dnl dropped.  The stored MF=1 copy is the one forwarded later.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([0032], [62f2])"])
+dnl Bytes 800..1199, MF clear: the real last fragment, completes the datagram.
+AT_CHECK([ovs-appctl netdev-dummy/receive p90 "IPF_DUP_FRAG([0064], [62c0])"])
+
+AT_CHECK([ovs-appctl dpctl/ipf-get-status -m \
+| grep -E 'num frag:|v4 frags accepted:|v4 frags completed:|v4 frags duplicate:|v4 frags beyond last:'], [], [dnl
+        num frag: 0
+        v4 frags accepted: 3
+        v4 frags completed: 3
+        v4 frags duplicate: 1
+        v4 frags beyond last: 0
+])
+
+dnl The stored fragments and the real last fragment are forwarded.  The MF=0
+dnl duplicate is not.
+AT_CHECK([ovs-pcap p1-tx.pcap], [0], [dnl
+IPF_DUP_FRAG([2000], [4324])
+IPF_DUP_FRAG([2032], [42f2])
+IPF_DUP_FRAG([0064], [62c0])
+])
 
 OVS_VSWITCHD_STOP
 AT_CLEANUP
@@ -5905,6 +6517,74 @@ AT_CHECK_UNQUOTED([tail -1 stdout], [0],
 
 OVS_VSWITCHD_STOP(["/filter is invalid: invalid: unknown field invalid/d
 /filter is invalid due to in_port field/d
+/mirror mymirror configuration is invalid/d"])
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - mirroring, filter with wildcards])
+AT_KEYWORDS([mirror mirrors mirroring])
+OVS_VSWITCHD_START
+add_of_ports br0 1 2 3
+AT_CHECK([ovs-vsctl \
+          set Bridge br0 mirrors=@m -- \
+          --id=@p3 get Port p3 -- \
+          --id=@m create Mirror name=mymirror select_all=true output_port=@p3 \
+          filter="\"ip,nw_src=192.168.0.0/24\""], [0], [ignore])
+
+AT_CHECK([ovs-ofctl add-flow br0 "in_port=1 actions=output:2"])
+
+match_flow="eth(src=50:54:00:00:00:05,dst=50:54:00:00:00:07),eth_type(0x0800),ipv4(src=192.168.0.1,dst=192.168.0.2,proto=6,tos=0,ttl=128,frag=no),tcp(dst=80)"
+nomatch_flow="eth(src=50:54:00:00:00:05,dst=50:54:00:00:00:07),eth_type(0x0800),ipv4(src=10.0.0.1,dst=192.168.0.2,proto=6,tos=0,ttl=128,frag=no),tcp(dst=80)"
+
+dnl A masked filter should be accepted and only matching flows mirrored.
+AT_CHECK([ovs-appctl ofproto/trace ovs-dummy "in_port(1),$match_flow"], [0], [stdout])
+AT_CHECK_UNQUOTED([tail -1 stdout], [0],
+  [Datapath actions: 3,2
+])
+
+AT_CHECK([ovs-appctl ofproto/trace ovs-dummy "in_port(1),$nomatch_flow"], [0], [stdout])
+AT_CHECK_UNQUOTED([tail -1 stdout], [0],
+  [Datapath actions: 2
+])
+
+dnl A masked L4 port filter should compose with the wildcards too.
+AT_CHECK([ovs-vsctl set mirror mymirror filter="\"tcp,tcp_dst=0x0050/0xfff0\""], [0])
+
+AT_CHECK([ovs-appctl ofproto/trace ovs-dummy "in_port(1),$match_flow"], [0], [stdout])
+AT_CHECK_UNQUOTED([tail -1 stdout], [0],
+  [Datapath actions: 3,2
+])
+
+nomatch_port_flow="eth(src=50:54:00:00:00:05,dst=50:54:00:00:00:07),eth_type(0x0800),ipv4(src=192.168.0.1,dst=192.168.0.2,proto=6,tos=0,ttl=128,frag=no),tcp(dst=443)"
+AT_CHECK([ovs-appctl ofproto/trace ovs-dummy "in_port(1),$nomatch_port_flow"], [0], [stdout])
+AT_CHECK_UNQUOTED([tail -1 stdout], [0],
+  [Datapath actions: 2
+])
+
+dnl Missing prerequisites, missing values and duplicate fields are still
+dnl rejected.
+AT_CHECK([ovs-vsctl set mirror mymirror filter="\"nw_src=192.168.0.0/24\""], [0])
+AT_CHECK([ovs-vsctl set mirror mymirror \
+          filter="\"ip,nw_src=192.168.0.0/24,nw_src=10.0.0.0/8\""], [0])
+AT_CHECK([ovs-vsctl set mirror mymirror filter="\"ip,ipv6\""], [0])
+AT_CHECK([ovs-vsctl set mirror mymirror filter="\"ip,nw_src\""], [0])
+
+dnl Each of the above four lines should produce two log messages.
+OVS_WAIT_UNTIL([test $(grep -Ec "filter is invalid|mirror mymirror configuration is invalid" ovs-vswitchd.log) -eq 8])
+AT_CHECK([grep -c "prerequisites not met for setting nw_src" ovs-vswitchd.log], [0], [1
+])
+AT_CHECK([grep -c "field nw_src set multiple times" ovs-vswitchd.log], [0], [1
+])
+AT_CHECK([grep -c "Ethernet type set multiple times" ovs-vswitchd.log], [0], [1
+])
+AT_CHECK([grep -c "bad value for nw_src" ovs-vswitchd.log], [0], [1
+])
+
+AT_CHECK([ovs-appctl ofproto/trace ovs-dummy "in_port(1),$match_flow"], [0], [stdout])
+AT_CHECK_UNQUOTED([tail -1 stdout], [0],
+  [Datapath actions: 2
+])
+
+OVS_VSWITCHD_STOP(["/filter is invalid: /d
 /mirror mymirror configuration is invalid/d"])
 AT_CLEANUP
 
@@ -6676,6 +7356,41 @@ OVS_WAIT_UNTIL_EQUAL([ovs-ofctl dump-flows -m br1 | grep "ct_state" | ofctl_stri
  table=1, n_packets=1, n_bytes=106, ct_state=+trk,icmp actions=output:2])
 
 OVS_WAIT_UNTIL([ovs-pcap p1-tx.pcap | grep -q "$packet"])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - evict recirculated OFPP_NONE flows on input port removal])
+AT_KEYWORDS([recirc revalidator])
+OVS_VSWITCHD_START
+add_of_ports br0 1 2
+
+m4_define([PKT], [m4_join([,],
+    [in_port(1)],
+    [eth(src=50:54:00:00:00:09,dst=50:54:00:00:00:0a)],
+    [eth_type(0x0800)],
+    [ipv4(src=192.168.0.2,dst=192.168.0.1,proto=6,tos=0,ttl=64,frag=no)])])
+
+AT_DATA([flows.txt], [dnl
+table=0,in_port=1,tcp actions=load:0xffff->NXM_OF_IN_PORT[[]],ct(zone=1,table=1)
+table=1,tcp actions=output:2
+])
+AT_CHECK([ovs-ofctl add-flows br0 flows.txt])
+
+dnl A few packets so both datapath flows get hits.
+for i in 1 2 3; do
+    AT_CHECK([ovs-appctl netdev-dummy/receive p1 'PKT'])
+done
+
+AT_CHECK([ovs-appctl dpctl/dump-flows | strip_used | strip_stats | sort], [0], [dnl
+flow-dump from the main thread:
+recirc_id(0),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=no), packets:0, bytes:0, used:0.0s, actions:ct(zone=1),recirc(0x1)
+recirc_id(0x1),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(proto=6,frag=no), packets:0, bytes:0, used:0.0s, actions:2
+])
+
+AT_CHECK([ovs-vsctl del-port br0 p1])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl dpctl/dump-flows])
 
 OVS_VSWITCHD_STOP
 AT_CLEANUP
@@ -8301,6 +9016,21 @@ table successfully flushed
 dnl Count number of static entries remaining.
 AT_CHECK_UNQUOTED([ovs-appctl fdb/stats-show br0 | grep static], [0], [dnl
   Current static MAC entries in the table : 17
+])
+
+dnl Check JSON output.
+AT_CHECK([ovs-appctl --format json --pretty fdb/stats-show br0], [0], [dnl
+{
+  "br0": {
+    "entries": {
+      "current": 17,
+      "maximum": 8192,
+      "static": 17},
+    "events": {
+      "evicted": 0,
+      "expired": 0,
+      "learned": 18,
+      "moved": 0}}}
 ])
 
 OVS_VSWITCHD_STOP
@@ -10450,18 +11180,21 @@ Globally enabled: false
 Datapaths:
 dummy@ovs-dummy:
   dummy
-    rx_offload_partial   : 0
-    rx_offload_full      : 0
-    rx_offload_miss      : 0
-    rx_offload_pipe_abort: 0
-    rx_offload_partial   : 0
-    rx_offload_full      : 0
-    rx_offload_miss      : 0
-    rx_offload_pipe_abort: 0
-    rx_offload_partial   : 0
-    rx_offload_full      : 0
-    rx_offload_miss      : 0
-    rx_offload_pipe_abort: 0
+    rx_offload_partial    : 0
+    rx_offload_alt_actions: 0
+    rx_offload_full       : 0
+    rx_offload_miss       : 0
+    rx_offload_pipe_abort : 0
+    rx_offload_partial    : 0
+    rx_offload_alt_actions: 0
+    rx_offload_full       : 0
+    rx_offload_miss       : 0
+    rx_offload_pipe_abort : 0
+    rx_offload_partial    : 0
+    rx_offload_alt_actions: 0
+    rx_offload_full       : 0
+    rx_offload_miss       : 0
+    rx_offload_pipe_abort : 0
   dummy_x
   - br0: port_no: 100
   - br1: port_no: 101
@@ -10479,18 +11212,21 @@ AT_CHECK([ovs-appctl --format json --pretty dpif/offload/show], [0], [dnl
         "ports": {
           "br0": {
             "port_no": 100,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
             "rx_offload_pipe_abort": 0},
           "br1": {
             "port_no": 101,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
             "rx_offload_pipe_abort": 0},
           "ovs-dummy": {
             "port_no": 0,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
@@ -10526,18 +11262,21 @@ Globally enabled: false
 Datapaths:
 dummy@ovs-dummy:
   dummy_x
-    rx_offload_partial   : 0
-    rx_offload_full      : 0
-    rx_offload_miss      : 0
-    rx_offload_pipe_abort: 0
-    rx_offload_partial   : 0
-    rx_offload_full      : 0
-    rx_offload_miss      : 0
-    rx_offload_pipe_abort: 0
-    rx_offload_partial   : 0
-    rx_offload_full      : 0
-    rx_offload_miss      : 0
-    rx_offload_pipe_abort: 0
+    rx_offload_partial    : 0
+    rx_offload_alt_actions: 0
+    rx_offload_full       : 0
+    rx_offload_miss       : 0
+    rx_offload_pipe_abort : 0
+    rx_offload_partial    : 0
+    rx_offload_alt_actions: 0
+    rx_offload_full       : 0
+    rx_offload_miss       : 0
+    rx_offload_pipe_abort : 0
+    rx_offload_partial    : 0
+    rx_offload_alt_actions: 0
+    rx_offload_full       : 0
+    rx_offload_miss       : 0
+    rx_offload_pipe_abort : 0
   dummy
   - br0: port_no: 100
   - br1: port_no: 101
@@ -10557,18 +11296,21 @@ AT_CHECK([ovs-appctl --format json --pretty dpif/offload/show], [0], [dnl
         "ports": {
           "br0": {
             "port_no": 100,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
             "rx_offload_pipe_abort": 0},
           "br1": {
             "port_no": 101,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
             "rx_offload_pipe_abort": 0},
           "ovs-dummy": {
             "port_no": 0,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
@@ -10605,18 +11347,21 @@ AT_CHECK([ovs-appctl --format json --pretty dpif/offload/show], [0], [dnl
         "ports": {
           "br0": {
             "port_no": 100,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
             "rx_offload_pipe_abort": 0},
           "ovs-dummy": {
             "port_no": 0,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
             "rx_offload_pipe_abort": 0},
           "p4": {
             "port_no": 4,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
@@ -10625,12 +11370,14 @@ AT_CHECK([ovs-appctl --format json --pretty dpif/offload/show], [0], [dnl
         "ports": {
           "p1": {
             "port_no": 1,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
             "rx_offload_pipe_abort": 0},
           "p3": {
             "port_no": 3,
+            "rx_offload_alt_actions": 0,
             "rx_offload_full": 0,
             "rx_offload_miss": 0,
             "rx_offload_partial": 0,
@@ -13956,11 +14703,16 @@ add_of_ports br0 1 2
 
 AT_CHECK([ovs-ofctl add-flow br0 action=NORMAL])
 
+AT_CHECK([ovs-appctl time/stop])
+
+# Give time for STP to synchronize.
+AT_CHECK([ovs-appctl time/warp 30000 3000], [0], [ignore])
+
 dnl Verify we are in forwarding state.
-OVS_WAIT_UNTIL([ovs-appctl stp/show br0 | grep "p1.*forwarding"])
+AT_CHECK([ovs-appctl stp/show br0 | grep "p1.*forwarding"], [0], [ignore])
 
 AT_CHECK([ovs-vsctl set bridge br0 stp_enable=false])
-OVS_WAIT_UNTIL([test -z "$(ovs-appctl stp/show)"])
+AT_CHECK([ovs-appctl stp/show])
 
 dnl Send a broadcast packet on p2, verify it floods to p1.
 AT_CHECK([ovs-appctl ofproto/trace br0 \
@@ -13984,11 +14736,16 @@ add_of_ports br0 1 2
 
 AT_CHECK([ovs-ofctl add-flow br0 action=NORMAL])
 
+AT_CHECK([ovs-appctl time/stop])
+
+# Give time for RSTP to synchronize.
+AT_CHECK([ovs-appctl time/warp 5000 500], [0], [ignore])
+
 dnl Verify we are in forwarding state.
-OVS_WAIT_UNTIL([ovs-appctl rstp/show br0 | grep "p1.*Designated"])
+AT_CHECK([ovs-appctl rstp/show br0 | grep "p1.*Designated"], [0], [ignore])
 
 AT_CHECK([ovs-vsctl set bridge br0 rstp_enable=false])
-OVS_WAIT_UNTIL([test -z "$(ovs-appctl rstp/show)"])
+AT_CHECK([ovs-appctl rstp/show])
 
 dnl Send a broadcast packet on p2, verify it floods to p1.
 AT_CHECK([ovs-appctl ofproto/trace br0 \
@@ -13998,6 +14755,98 @@ AT_CHECK([ovs-appctl ofproto/trace br0 \
 
 AT_CHECK([tail -1 stdout], [0], [dnl
 Datapath actions: 100,1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - bundle floodable flag on internal port - STP])
+AT_KEYWORDS([stp bundle floodable])
+OVS_VSWITCHD_START
+
+add_of_ports br0 1 2 3
+AT_CHECK([ovs-vsctl set interface p1 type=internal])
+
+AT_CHECK([ovs-vsctl set bridge br0 stp_enable=true])
+AT_CHECK([ovs-ofctl add-flow br0 action=NORMAL])
+
+AT_CHECK([ovs-appctl time/stop])
+
+# Give time for STP to synchronize.
+AT_CHECK([ovs-appctl time/warp 30000 3000], [0], [ignore])
+
+dnl Verify we are in forwarding state.
+AT_CHECK([ovs-appctl stp/show br0 | grep "p2.*forwarding"], [0], [ignore])
+AT_CHECK([ovs-appctl stp/show br0 | grep "p3.*forwarding"], [0], [ignore])
+
+dnl Send a broadcast packet on p2, verify it floods to the bridge port, the
+dnl internal p1 and the dummy p3.
+AT_CHECK([ovs-appctl ofproto/trace br0 \
+          'in_port=p2,eth_src=00:00:00:00:00:01,eth_dst=ff:ff:ff:ff:ff:ff' \
+          -generate --names], [0], [stdout])
+AT_CHECK([tail -1 stdout | sed 's/Datapath actions: //' \
+            | tr "," "\n" | sort | tr "\n" ","], [0], [br0,p1,p3,])
+
+dnl Delete p3 to trigger reconfiguration.
+AT_CHECK([ovs-vsctl del-port p3])
+
+dnl Verify we are still in forwarding state.
+AT_CHECK([ovs-appctl time/warp 30000 3000], [0], [ignore])
+AT_CHECK([ovs-appctl stp/show br0 | grep "p2.*forwarding"], [0], [ignore])
+
+dnl Send a broadcast packet on p2, verify it still floods to both the bridge
+dnl port and the p1.
+AT_CHECK([ovs-appctl ofproto/trace br0 \
+          'in_port=p2,eth_src=00:00:00:00:00:01,eth_dst=ff:ff:ff:ff:ff:ff' \
+          -generate --names], [0], [stdout])
+AT_CHECK([tail -1 stdout], [0], [dnl
+Datapath actions: br0,p1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - bundle floodable flag on internal port - RSTP])
+AT_KEYWORDS([rstp bundle floodable])
+OVS_VSWITCHD_START
+
+add_of_ports br0 1 2 3
+AT_CHECK([ovs-vsctl set interface p1 type=internal])
+
+AT_CHECK([ovs-vsctl set bridge br0 rstp_enable=true])
+AT_CHECK([ovs-ofctl add-flow br0 action=NORMAL])
+
+AT_CHECK([ovs-appctl time/stop])
+
+# Give time for RSTP to synchronize.
+AT_CHECK([ovs-appctl time/warp 5000 500], [0], [ignore])
+
+dnl Verify we are in forwarding state.
+AT_CHECK([ovs-appctl rstp/show br0 | grep "p2.*Designated"], [0], [ignore])
+AT_CHECK([ovs-appctl rstp/show br0 | grep "p3.*Designated"], [0], [ignore])
+
+dnl Send a broadcast packet on p2, verify it floods to the bridge port, the
+dnl internal p1 and the dummy p3.
+AT_CHECK([ovs-appctl ofproto/trace br0 \
+          'in_port=p2,eth_src=00:00:00:00:00:01,eth_dst=ff:ff:ff:ff:ff:ff' \
+          -generate --names], [0], [stdout])
+AT_CHECK([tail -1 stdout | sed 's/Datapath actions: //' \
+            | tr "," "\n" | sort | tr "\n" ","], [0], [br0,p1,p3,])
+
+dnl Delete p3 to trigger reconfiguration.
+AT_CHECK([ovs-vsctl del-port p3])
+
+dnl Verify we are still in forwarding state.
+AT_CHECK([ovs-appctl time/warp 5000 500], [0], [ignore])
+AT_CHECK([ovs-appctl rstp/show br0 | grep "p2.*Designated"], [0], [ignore])
+
+dnl Send a broadcast packet on p2, verify it still floods to both the bridge
+dnl port and the p1.
+AT_CHECK([ovs-appctl ofproto/trace br0 \
+          'in_port=p2,eth_src=00:00:00:00:00:01,eth_dst=ff:ff:ff:ff:ff:ff' \
+          -generate --names], [0], [stdout])
+AT_CHECK([tail -1 stdout], [0], [dnl
+Datapath actions: br0,p1
 ])
 
 OVS_VSWITCHD_STOP

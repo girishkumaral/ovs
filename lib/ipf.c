@@ -82,7 +82,11 @@ enum ipf_counter_type {
     IPF_NFRAGS_COMPL_SENT,
     IPF_NFRAGS_EXPIRED,
     IPF_NFRAGS_TOO_SMALL,
+    IPF_NFRAGS_TOO_LARGE,
     IPF_NFRAGS_OVERLAP,
+    IPF_NFRAGS_DUPLICATE,
+    IPF_NFRAGS_DISCARDED,
+    IPF_NFRAGS_BEYOND_LAST,
     IPF_NFRAGS_PURGED,
     IPF_NFRAGS_NUM_CNTS,
 };
@@ -97,6 +101,7 @@ struct ipf_frag {
     struct dp_packet *pkt;
     uint16_t start_data_byte;
     uint16_t end_data_byte;
+    bool last_frag;                /* True if this was the MF=0 fragment. */
 };
 
 /* The key for a collection of fragments potentially making up an unfragmented
@@ -396,8 +401,14 @@ ipf_list_complete(const struct ipf_list *ipf_list)
             != ipf_list->frag_list[i].start_data_byte) {
             return false;
         }
+
+        /* Only the final fragment may have MF=0, data past it is invalid. */
+        if (ipf_list->frag_list[i - 1].last_frag) {
+            return false;
+        }
     }
-    return true;
+
+    return ipf_list->frag_list[ipf_list->last_inuse_idx].last_frag;
 }
 
 /* Runs O(n) for a sorted or almost sorted list. */
@@ -433,6 +444,13 @@ ipf_reassemble_v4_frags(struct ipf_list *ipf_list)
 
     int rest_len = frag_list[ipf_list->last_inuse_idx].end_data_byte -
                    frag_list[1].start_data_byte + 1;
+
+    if (rest_len <= 0) {
+        ipf_print_reass_packet(
+            "Invalid v4 fragment bounds in reassembly; v4 hdr:", l3);
+        dp_packet_delete(pkt);
+        return NULL;
+    }
 
     if (orig_len + rest_len > IPV4_PACKET_MAX_SIZE) {
         ipf_print_reass_packet(
@@ -483,6 +501,13 @@ ipf_reassemble_v6_frags(struct ipf_list *ipf_list)
 
     int rest_len = frag_list[ipf_list->last_inuse_idx].end_data_byte -
                    frag_list[1].start_data_byte + 1;
+
+    if (rest_len <= 0) {
+        ipf_print_reass_packet(
+            "Invalid v6 fragment bounds in reassembly; v6 hdr:", l3);
+        dp_packet_delete(pkt);
+        return NULL;
+    }
 
     if (orig_len + rest_len > IPV6_PACKET_MAX_DATA) {
         ipf_print_reass_packet(
@@ -661,16 +686,31 @@ invalid_pkt:
 }
 
 static bool
-ipf_v4_key_extract(struct dp_packet *pkt, ovs_be16 dl_type, uint16_t zone,
-                   struct ipf_list_key *key, uint16_t *start_data_byte,
-                   uint16_t *end_data_byte, bool *ff, bool *lf)
+ipf_v4_key_extract(struct ipf *ipf, struct dp_packet *pkt, ovs_be16 dl_type,
+                   uint16_t zone, struct ipf_list_key *key,
+                   uint16_t *start_data_byte, uint16_t *end_data_byte,
+                   bool *ff, bool *lf)
 {
     const struct ip_header *l3 = dp_packet_l3(pkt);
     uint16_t ip_tot_len = ntohs(l3->ip_tot_len);
     size_t ip_hdr_len = IP_IHL(l3->ip_ihl_ver) * 4;
+    uint32_t start = ntohs(l3->ip_frag_off & htons(IP_FRAG_OFF_MASK)) * 8;
 
-    *start_data_byte = ntohs(l3->ip_frag_off & htons(IP_FRAG_OFF_MASK)) * 8;
-    *end_data_byte = *start_data_byte + ip_tot_len - ip_hdr_len - 1;
+    /* A fragment carrying no data is considered an error. */
+    if (ip_tot_len <= ip_hdr_len) {
+        ipf_count(ipf, false, IPF_NFRAGS_TOO_SMALL);
+        return false;
+    }
+
+    /* Fragments whose data ends past 65535 bytes would wrap the uint16_t
+     * fragment bounds, corrupting reassembly. */
+    if (start + (ip_tot_len - ip_hdr_len) - 1 > UINT16_MAX) {
+        ipf_count(ipf, false, IPF_NFRAGS_TOO_LARGE);
+        return false;
+    }
+
+    *start_data_byte = start;
+    *end_data_byte = start + (ip_tot_len - ip_hdr_len) - 1;
     *ff = ipf_is_first_v4_frag(pkt);
     *lf = ipf_is_last_v4_frag(pkt);
     memset(key, 0, sizeof *key);
@@ -742,10 +782,11 @@ invalid_pkt:
 
 }
 
-static void
-ipf_v6_key_extract(struct dp_packet *pkt, ovs_be16 dl_type, uint16_t zone,
-                   struct ipf_list_key *key, uint16_t *start_data_byte,
-                   uint16_t *end_data_byte, bool *ff, bool *lf)
+static bool
+ipf_v6_key_extract(struct ipf *ipf, struct dp_packet *pkt, ovs_be16 dl_type,
+                   uint16_t zone, struct ipf_list_key *key,
+                   uint16_t *start_data_byte, uint16_t *end_data_byte,
+                   bool *ff, bool *lf)
 {
     const struct ovs_16aligned_ip6_hdr *l3 = dp_packet_l3(pkt);
     uint8_t nw_frag = 0;
@@ -758,9 +799,25 @@ ipf_v6_key_extract(struct dp_packet *pkt, ovs_be16 dl_type, uint16_t zone,
                         NULL);
     ovs_assert(nw_frag && frag_hdr);
     ovs_be16 ip6f_offlg = frag_hdr->ip6f_offlg;
-    *start_data_byte = ntohs(ip6f_offlg & IP6F_OFF_MASK) +
+    uint32_t start = ntohs(ip6f_offlg & IP6F_OFF_MASK) +
         sizeof (struct ovs_16aligned_ip6_frag);
-    *end_data_byte = *start_data_byte + dp_packet_l4_size(pkt) - 1;
+    size_t l4_size = dp_packet_l4_size(pkt);
+
+    /* A fragment carrying no data is considered an error. */
+    if (!l4_size) {
+        ipf_count(ipf, true, IPF_NFRAGS_TOO_SMALL);
+        return false;
+    }
+
+    /* As in ipf_v4_key_extract(), reject fragments whose data would wrap the
+     * uint16_t fragment bounds. */
+    if (start + l4_size - 1 > UINT16_MAX) {
+        ipf_count(ipf, true, IPF_NFRAGS_TOO_LARGE);
+        return false;
+    }
+
+    *start_data_byte = start;
+    *end_data_byte = start + l4_size - 1;
     *ff = ipf_is_first_v6_frag(ip6f_offlg);
     *lf = ipf_is_last_v6_frag(ip6f_offlg);
     memset(key, 0, sizeof *key);
@@ -773,6 +830,7 @@ ipf_v6_key_extract(struct dp_packet *pkt, ovs_be16 dl_type, uint16_t zone,
     key->nw_proto = 0;   /* Not used for key for V6. */
     key->zone = zone;
     key->recirc_id = pkt->md.recirc_id;
+    return true;
 }
 
 static bool
@@ -806,26 +864,94 @@ ipf_list_key_lookup(struct ipf *ipf, const struct ipf_list_key *key,
     return NULL;
 }
 
+/* Returns true if the new fragment is an exact duplicate of an existing
+ * fragment, i.e. it covers the same byte range.  Per RFC 8200, an exact
+ * duplicate may be dropped on its own while keeping the rest of the
+ * fragment list for later reassembly. */
 static bool
 ipf_is_frag_duped(const struct ipf_frag *frag_list, int last_inuse_idx,
                   size_t start_data_byte, size_t end_data_byte)
     /* OVS_REQUIRES(ipf_lock) */
 {
     for (int i = 0; i <= last_inuse_idx; i++) {
-        if ((start_data_byte >= frag_list[i].start_data_byte &&
-            start_data_byte <= frag_list[i].end_data_byte) ||
-            (end_data_byte >= frag_list[i].start_data_byte &&
-             end_data_byte <= frag_list[i].end_data_byte)) {
+        if (start_data_byte == frag_list[i].start_data_byte &&
+            end_data_byte == frag_list[i].end_data_byte) {
             return true;
         }
     }
+
     return false;
 }
 
-/* Adds a fragment to a list of fragments, if the fragment is not a
- * duplicate. If the fragment is a duplicate, that fragment is marked
- * invalid to avoid the work that conntrack would do to mark the fragment
- * as invalid, which it will in all cases. */
+/* Returns true if the new fragment overlaps any existing fragment without
+ * being an exact duplicate.  Uses closed-interval overlap:
+ * start_a <= end_b && end_a >= start_b. */
+static bool
+ipf_is_frag_overlap(const struct ipf_frag *frag_list, int last_inuse_idx,
+                    size_t start_data_byte, size_t end_data_byte)
+    /* OVS_REQUIRES(ipf_lock) */
+{
+    for (int i = 0; i <= last_inuse_idx; i++) {
+        if (start_data_byte <= frag_list[i].end_data_byte &&
+            end_data_byte >= frag_list[i].start_data_byte &&
+            !(start_data_byte == frag_list[i].start_data_byte &&
+              end_data_byte == frag_list[i].end_data_byte)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/* Returns true if accepting this fragment would be inconsistent with an
+ * MF=0 (last) fragment.  The last fragment fixes the datagram's total length,
+ * so any octet at a higher offset is invalid per the IPv4 (RFC 791) and IPv6
+ * (RFC 8200, Section 4.5) reassembly procedures.  This covers two cases, a
+ * fragment starting past an already seen last fragment, and an incoming last
+ * fragment that ends before data already queued beyond it. */
+static bool
+ipf_is_beyond_last_frag(const struct ipf_frag *frag_list, int last_inuse_idx,
+                        uint16_t start_data_byte, uint16_t end_data_byte,
+                        bool lf)
+    /* OVS_REQUIRES(ipf_lock) */
+{
+    for (int i = 0; i <= last_inuse_idx; i++) {
+        if (frag_list[i].last_frag
+            && start_data_byte > frag_list[i].end_data_byte) {
+            return true;
+        }
+
+        if (lf && frag_list[i].end_data_byte > end_data_byte) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/* Drops the entire fragment list: deletes every fragment packet held by the
+ * list and removes the list from the tracking datastructures.  Per RFC 5722
+ * and RFC 8200, when an overlapping fragment is detected the whole datagram
+ * and all of its already received fragments must be silently discarded. */
+static void
+ipf_drop_frag_chain(struct ipf *ipf, struct ipf_list *ipf_list, bool v6)
+    OVS_REQUIRES(ipf->ipf_lock)
+{
+    for (int i = 0; i <= ipf_list->last_inuse_idx; i++) {
+        dp_packet_delete(ipf_list->frag_list[i].pkt);
+        atomic_count_dec(&ipf->nfrag);
+        ipf_count(ipf, v6, IPF_NFRAGS_DISCARDED);
+    }
+
+    ipf_list_clean(&ipf->frag_lists, ipf_list);
+}
+
+/* Adds a fragment to a list of fragments.  An exact duplicate fragment is
+ * dropped on its own, keeping the rest of the list (RFC 8200).  An
+ * overlapping (but not duplicate) fragment causes the whole fragment list to
+ * be dropped (see ipf_drop_frag_chain(), RFC 5722 / RFC 8200).  A fragment
+ * with data beyond an already seen last (MF=0) fragment is dropped on its own
+ * (RFC 791 / RFC 8200). */
 static bool
 ipf_process_frag(struct ipf *ipf, struct ipf_list *ipf_list,
                  struct dp_packet *pkt, uint16_t start_data_byte,
@@ -835,14 +961,19 @@ ipf_process_frag(struct ipf *ipf, struct ipf_list *ipf_list,
 {
     bool duped_frag = ipf_is_frag_duped(ipf_list->frag_list,
         ipf_list->last_inuse_idx, start_data_byte, end_data_byte);
+    bool overlap_frag = ipf_is_frag_overlap(ipf_list->frag_list,
+        ipf_list->last_inuse_idx, start_data_byte, end_data_byte);
+    bool beyond_last = ipf_is_beyond_last_frag(ipf_list->frag_list,
+        ipf_list->last_inuse_idx, start_data_byte, end_data_byte, lf);
     int last_inuse_idx = ipf_list->last_inuse_idx;
 
-    if (!duped_frag) {
+    if (!duped_frag && !overlap_frag && !beyond_last) {
         if (last_inuse_idx < ipf_list->size - 1) {
             struct ipf_frag *frag = &ipf_list->frag_list[last_inuse_idx + 1];
             frag->pkt = pkt;
             frag->start_data_byte = start_data_byte;
             frag->end_data_byte = end_data_byte;
+            frag->last_frag = lf;
             ipf_list->last_inuse_idx++;
             atomic_count_inc(&ipf->nfrag);
             ipf_count(ipf, v6, IPF_NFRAGS_ACCEPTED);
@@ -850,11 +981,20 @@ ipf_process_frag(struct ipf *ipf, struct ipf_list *ipf_list,
         } else {
             OVS_NOT_REACHED();
         }
-    } else {
+    } else if (duped_frag) {
+        /* RFC 8200: an exact duplicate may be dropped while keeping the rest
+         * of the fragment list for later reassembly. */
+        ipf_count(ipf, v6, IPF_NFRAGS_DUPLICATE);
+        dp_packet_delete(pkt);
+    } else if (overlap_frag) {
         ipf_count(ipf, v6, IPF_NFRAGS_OVERLAP);
-        pkt->md.ct_state = CS_INVALID;
-        return false;
+        dp_packet_delete(pkt);
+        ipf_drop_frag_chain(ipf, ipf_list, v6);
+    } else {
+        ipf_count(ipf, v6, IPF_NFRAGS_BEYOND_LAST);
+        dp_packet_delete(pkt);
     }
+
     return true;
 }
 
@@ -892,11 +1032,17 @@ ipf_handle_frag(struct ipf *ipf, struct dp_packet *pkt, ovs_be16 dl_type,
     bool v6 = dl_type == htons(ETH_TYPE_IPV6);
 
     if (v6 && ipf_get_v6_enabled(ipf)) {
-        ipf_v6_key_extract(pkt, dl_type, zone, &key, &start_data_byte,
-                           &end_data_byte, &ff, &lf);
+        if (!ipf_v6_key_extract(ipf, pkt, dl_type, zone, &key,
+                                &start_data_byte, &end_data_byte, &ff, &lf)) {
+            dp_packet_delete(pkt);
+            return true;
+        }
     } else if (!v6 && ipf_get_v4_enabled(ipf)) {
-        ipf_v4_key_extract(pkt, dl_type, zone, &key, &start_data_byte,
-                           &end_data_byte, &ff, &lf);
+        if (!ipf_v4_key_extract(ipf, pkt, dl_type, zone, &key,
+                                &start_data_byte, &end_data_byte, &ff, &lf)) {
+            dp_packet_delete(pkt);
+            return true;
+        }
     } else {
         return false;
     }
@@ -1439,8 +1585,16 @@ ipf_get_status(struct ipf *ipf, struct ipf_status *ipf_status)
                         &ipf_status->v4.nfrag_expired_sent);
     atomic_read_relaxed(&ipf->n4frag_cnt[IPF_NFRAGS_TOO_SMALL],
                         &ipf_status->v4.nfrag_too_small);
+    atomic_read_relaxed(&ipf->n4frag_cnt[IPF_NFRAGS_TOO_LARGE],
+                        &ipf_status->v4.nfrag_too_large);
     atomic_read_relaxed(&ipf->n4frag_cnt[IPF_NFRAGS_OVERLAP],
                         &ipf_status->v4.nfrag_overlap);
+    atomic_read_relaxed(&ipf->n4frag_cnt[IPF_NFRAGS_DUPLICATE],
+                        &ipf_status->v4.nfrag_duplicate);
+    atomic_read_relaxed(&ipf->n4frag_cnt[IPF_NFRAGS_DISCARDED],
+                        &ipf_status->v4.nfrag_discarded);
+    atomic_read_relaxed(&ipf->n4frag_cnt[IPF_NFRAGS_BEYOND_LAST],
+                        &ipf_status->v4.nfrag_beyond_last);
     atomic_read_relaxed(&ipf->n4frag_cnt[IPF_NFRAGS_PURGED],
                         &ipf_status->v4.nfrag_purged);
 
@@ -1455,8 +1609,16 @@ ipf_get_status(struct ipf *ipf, struct ipf_status *ipf_status)
                         &ipf_status->v6.nfrag_expired_sent);
     atomic_read_relaxed(&ipf->n6frag_cnt[IPF_NFRAGS_TOO_SMALL],
                         &ipf_status->v6.nfrag_too_small);
+    atomic_read_relaxed(&ipf->n6frag_cnt[IPF_NFRAGS_TOO_LARGE],
+                        &ipf_status->v6.nfrag_too_large);
     atomic_read_relaxed(&ipf->n6frag_cnt[IPF_NFRAGS_OVERLAP],
                         &ipf_status->v6.nfrag_overlap);
+    atomic_read_relaxed(&ipf->n6frag_cnt[IPF_NFRAGS_DUPLICATE],
+                        &ipf_status->v6.nfrag_duplicate);
+    atomic_read_relaxed(&ipf->n6frag_cnt[IPF_NFRAGS_DISCARDED],
+                        &ipf_status->v6.nfrag_discarded);
+    atomic_read_relaxed(&ipf->n6frag_cnt[IPF_NFRAGS_BEYOND_LAST],
+                        &ipf_status->v6.nfrag_beyond_last);
     atomic_read_relaxed(&ipf->n6frag_cnt[IPF_NFRAGS_PURGED],
                         &ipf_status->v6.nfrag_purged);
     return 0;

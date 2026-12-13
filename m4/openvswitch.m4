@@ -170,6 +170,13 @@ OpenFlow connections over SSL/TLS will not be supported.
    AM_CONDITIONAL([HAVE_OPENSSL], [test "$HAVE_OPENSSL" = yes])
    if test "$HAVE_OPENSSL" = yes; then
       AC_DEFINE([HAVE_OPENSSL], [1], [Define to 1 if OpenSSL is installed.])
+      dnl OpenSSL may be built without ChaCha20 support, e.g. when it only
+      dnl offers approved algorithms in FIPS mode, so detect it separately.
+      AC_CHECK_DECLS([EVP_chacha20],
+                     [AC_DEFINE([HAVE_CHACHA20_EVP], [1],
+                                [Define to 1 if OpenSSL provides ChaCha20.])],
+                     [],
+                     [[#include <openssl/evp.h>]])
    fi
 ])
 
@@ -246,7 +253,8 @@ AC_DEFUN([OVS_CHECK_PYTHON3],
         ovs_cv_python3=$PYTHON3
       else
         ovs_cv_python3=no
-        for binary in python3 python3.7 python3.8 python3.9 python3.10 python3.11 python3.12 python3.13; do
+        for binary in python3 python3.7 python3.8 python3.9 python3.10 \
+                      python3.11 python3.12 python3.13 python3.14 python3.15; do
           ovs_save_IFS=$IFS; IFS=$PATH_SEPARATOR
           for dir in $PATH; do
             IFS=$ovs_save_IFS

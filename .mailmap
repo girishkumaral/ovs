@@ -9,8 +9,9 @@
 #   Use "Name" and "<email>" for any commit with the address "<email2>".  This is useful
 #   when a person has used more than one email address.
 
-Aaron Conole <aconole@redhat.com> <aaron@bytheb.org>
-Aaron Conole <aconole@redhat.com> <aconole@bytheb.org>
+Aaron Conole <aconole@ovn.org> <aconole@redhat.com>
+Aaron Conole <aconole@ovn.org> <aaron@bytheb.org>
+Aaron Conole <aconole@ovn.org> <aconole@bytheb.org>
 Aaron Rosen <aaronorosen@gmail.com> <arosen@clemson.edu>
 Alex Wang <ee07b291@gmail.com> <alexw@nicira.com>
 Alexey I. Froloff <raorn@raorn.name> <raorn@altlinux.org>
@@ -31,6 +32,7 @@ Chandra Sekhar Vejendla <csvejend@us.ibm.com>
 Daniele Di Proietto <diproiettod@vmware.com> <daniele.di.proietto@gmail.com>
 Daniele Di Proietto <diproiettod@vmware.com> <ddiproietto@vmware.com>
 Ed Maste <emaste@freebsd.org> <emaste@adaranet.com>
+Eelco Chaudron <echaudron@ovn.org> <echaudro@redhat.com>
 Eli Britstein <elibr@nvidia.com> <elibr@mellanox.com>
 Ethan J. Jackson <ejj@eecs.berkeley.edu> <ethan@nicira.com>
 Fischetti, Antonio <antonio.fischetti@intel.com>

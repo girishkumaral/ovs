@@ -486,7 +486,7 @@ p1: flow del: mark: 1
    # Check if partial hw offload was hit in dpif-netdev.
    m4_if([$1], [dummy-pmd],
          [AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show \
-                    | grep -q "PHWOL hits:                  1"])])
+                    | grep -q "PHWOL without ACT hits:            1 "])])
 
    OVS_VSWITCHD_STOP
    AT_CLEANUP])
@@ -568,7 +568,7 @@ udp,in_port=ANY,dl_vlan=99,dl_vlan_pcp=7,vlan_tci1=0x0000,dl_src=00:06:07:08:09:
    # Check if partial hw offload was hit in dpif-netdev.
    m4_if([$1], [dummy-pmd],
          [AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show \
-                    | grep -q "PHWOL hits:                  1"])])
+                    | grep -q "PHWOL without ACT hits:            1 "])])
 
    OVS_VSWITCHD_STOP
    AT_CLEANUP])
@@ -650,7 +650,7 @@ arp,in_port=ANY,dl_vlan=11,dl_vlan_pcp=7,vlan_tci1=0x0000,dl_src=00:06:07:08:09:
    # Check if partial hw offload was hit in dpif-netdev.
    m4_if([$1], [dummy-pmd],
          [AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show \
-                    | grep -q "PHWOL hits:                  1"])])
+                    | grep -q "PHWOL without ACT hits:            1 "])])
 
    OVS_VSWITCHD_STOP
    AT_CLEANUP])
@@ -726,9 +726,9 @@ p1: flow del: mark: 1
 
 # Check if we do not hit partial hw offload.
 AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show \
-          | grep -q "PHWOL hits:                  0 "])
+          | grep -q "PHWOL without ACT hits:            0 "])
 
-# Verify two packets where received.
+# Verify two packets were received.
 AT_CHECK([[[ $(ovs-pcap p2.pcap | grep -c "$packet_hex") -eq 2 ]]])
 
 # Verify that we observe one miss, one packet processed by hardware,
@@ -737,6 +737,7 @@ AT_CHECK(
   [ovs-appctl --format json dpif/offload/show \
      | sed 's/.*"p1":{\([[^}]]*\)}.*/\1/; s/,/\n/g; s/"//g' \
      | sed -n '/^rx_offload_/p' | sort], [0], [dnl
+rx_offload_alt_actions:0
 rx_offload_full:1
 rx_offload_miss:1
 rx_offload_partial:0
@@ -759,10 +760,109 @@ AT_CHECK(
   [ovs-appctl --format json dpif/offload/show \
      | sed 's/.*"p1":{\([[^}]]*\)}.*/\1/; s/,/\n/g; s/"//g' \
      | sed -n '/^rx_offload_/p' | sort], [0], [dnl
+rx_offload_alt_actions:0
 rx_offload_full:2
 rx_offload_miss:2
 rx_offload_partial:0
 rx_offload_pipe_abort:1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([dpif-netdev - full hw offload - alt actions - dummy-pmd])
+OVS_VSWITCHD_START(
+  [add-port br0 p1 -- \
+   add-port br0 p2 -- \
+   set interface br0 options:tx_pcap=br0.pcap -- \
+   set interface p1 type=dummy-pmd ofport_request=1 options:ifindex=1100 -- \
+   set interface p2 type=dummy-pmd ofport_request=2 options:ifindex=1200 \
+     options:tx_pcap=p2.pcap -- \
+   set bridge br0 datapath-type=dummy other-config:datapath-id=1234 \
+     fail-mode=secure], [], [], [--dummy-numa="0,0,0,0,1,1,1,1"])
+AT_CHECK([ovs-appctl vlog/set dpif:file:dbg dpif_netdev:file:dbg \
+          dpif_offload_dummy:file:dbg])
+
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:hw-offload=true])
+OVS_WAIT_UNTIL([grep "Flow HW offload is enabled" ovs-vswitchd.log])
+
+# Install a flow that outputs to both a dummy-pmd port (p2, offloadable
+# in hardware) and the bridge's internal LOCAL port (br0, dummy-internal,
+# not offloadable).  Hardware handles the match; the dummy-pmd output is
+# treated as the HW-side action, while the LOCAL output is returned as
+# alt_actions for the CPU to execute.
+AT_CHECK([ovs-ofctl del-flows br0])
+AT_CHECK([ovs-ofctl add-flow br0 in_port=1,actions=p2,LOCAL])
+
+packet="\
+  eth_src=00:06:07:08:09:0a,eth_dst=00:01:02:03:04:05,\
+  udp,ip_src=127.0.0.1,ip_dst=127.0.0.1,nw_ttl=64,\
+  udp_src=54392,udp_dst=5201"
+packet_hex=$(ovs-ofctl compose-packet --bare "${packet}")
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 $packet_hex], [0])
+
+OVS_WAIT_UNTIL([grep "miss upcall" ovs-vswitchd.log])
+AT_CHECK([grep -A 1 'miss upcall' ovs-vswitchd.log | tail -n 1], [0], [dnl
+recirc_id(0),dp_hash(0),skb_priority(0),in_port(1),skb_mark(0),ct_state(0),ct_zone(0),ct_mark(0),ct_label(0),packet_type(ns=0,id=0),eth(src=00:06:07:08:09:0a,dst=00:01:02:03:04:05),eth_type(0x0800),ipv4(src=127.0.0.1,dst=127.0.0.1,proto=17,tos=0,ttl=64,frag=no),udp(src=54392,dst=5201)
+])
+
+# Check that flow successfully offloaded.
+OVS_WAIT_UNTIL([grep "succeed to add netdev flow" ovs-vswitchd.log])
+AT_CHECK([filter_hw_flow_install < ovs-vswitchd.log | strip_xout], [0], [dnl
+p1: flow put[[create]]: flow match: recirc_id=0,eth,ip,in_port=1,vlan_tci=0x0000/0x1fff,nw_frag=no, mark: 1
+])
+
+# Check that datapath flow installed successfully.
+AT_CHECK([filter_flow_install < ovs-vswitchd.log | strip_xout], [0], [dnl
+recirc_id(0),in_port(1),packet_type(ns=0,id=0),eth_type(0x0800),ipv4(frag=no), actions: <del>
+])
+
+# Inject the same packet again.
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 $packet_hex], [0])
+
+# Check for successful packet matching with installed offloaded flow.
+AT_CHECK([filter_hw_packet_netdev_dummy < ovs-vswitchd.log | strip_xout], [0], [dnl
+p1: packet: udp,vlan_tci=0x0000,dl_src=00:06:07:08:09:0a,dl_dst=00:01:02:03:04:05,nw_src=127.0.0.1,nw_dst=127.0.0.1,nw_tos=0,nw_ecn=0,nw_ttl=64,nw_frag=no,tp_src=54392,tp_dst=5201 matches with flow: recirc_id=0,eth,ip,vlan_tci=0x0000/0x1fff,nw_frag=no with mark: 1
+])
+
+# Dump the datapath flow to see that actions was executed for a packet.
+AT_CHECK([ovs-appctl dpctl/dump-flows -m | strip_hw_offload], [0], [dnl
+recirc_id(0),in_port(p1),packet_type(ns=0,id=0),eth(),eth_type(0x0800),ipv4(),udp(), packets:1, bytes:106, used:0.0s, offloaded:yes, dp:dummy, actions:p2,br0
+])
+
+# Wait for datapath flow expiration.
+ovs-appctl time/stop
+ovs-appctl time/warp 15000
+ovs-appctl revalidator/wait
+
+# Check that flow successfully deleted from HW.
+OVS_WAIT_UNTIL([grep "succeed to delete netdev flow" ovs-vswitchd.log])
+AT_CHECK([filter_hw_flow_del < ovs-vswitchd.log | strip_xout], [0], [dnl
+p1: flow del: mark: 1
+])
+
+# Check if we hit partial hw offload.
+AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show \
+          | grep -q "PHWOL with ACT hits :              1 "])
+
+# Verify two packets were received.
+AT_CHECK([[[ $(ovs-pcap p2.pcap | grep -c "$packet_hex") -eq 2 ]]])
+
+# Verify we received the packet on br0.
+AT_CHECK([[[ $(ovs-pcap br0.pcap | grep -c "$packet_hex") -eq 2 ]]])
+
+# Verify offload statistics: one miss (first packet), one full (second
+# packet matched in HW), and one alt_actions return from hw_post_process.
+AT_CHECK(
+  [ovs-appctl --format json dpif/offload/show \
+     | sed 's/.*"p1":{\([[^}]]*\)}.*/\1/; s/,/\n/g; s/"//g' \
+     | sed -n '/^rx_offload_/p' | sort], [0], [dnl
+rx_offload_alt_actions:1
+rx_offload_full:1
+rx_offload_miss:1
+rx_offload_partial:0
+rx_offload_pipe_abort:0
 ])
 
 OVS_VSWITCHD_STOP
@@ -838,6 +938,7 @@ AT_CHECK(
   [ovs-appctl --format json dpif/offload/show \
      | sed 's/.*"p1":{\([[^}]]*\)}.*/\1/; s/,/\n/g; s/"//g' \
      | sed -n '/^rx_offload_/p' | sort], [0], [dnl
+rx_offload_alt_actions:0
 rx_offload_full:1
 rx_offload_miss:1
 rx_offload_partial:0
@@ -1204,31 +1305,31 @@ AT_CHECK([cat good_frame | sed -e "s/6b72/dead/" > bad_frame])
 CHECK_FWD_PACKET(p1, p2, , [bad_frame], [bad_frame])
 dnl First packet, no simple matching.
 AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show | grep 'Simple Match hits'], [0], [dnl
-  - Simple Match hits:           0  (  0.0 %)
+  - Simple Match hits:                 0  (  0.0 %)
 ])
 
 dnl No Rx flag.
 CHECK_FWD_PACKET(p1, p2, , [bad_frame], [bad_frame])
 AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show | grep 'Simple Match hits'], [0], [dnl
-  - Simple Match hits:           1  ( 50.0 %)
+  - Simple Match hits:                 1  ( 50.0 %)
 ])
 
 dnl Flag as Rx good.
 CHECK_FWD_PACKET(p1, p2, ol_l4_rx_csum_set_good, [bad_frame], [bad_frame])
 AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show | grep 'Simple Match hits'], [0], [dnl
-  - Simple Match hits:           2  ( 66.7 %)
+  - Simple Match hits:                 2  ( 66.7 %)
 ])
 
 dnl Flag as Rx bad.
 CHECK_FWD_PACKET(p1, p2, ol_l4_rx_csum_set_bad, [bad_frame], [bad_frame])
 AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show | grep 'Simple Match hits'], [0], [dnl
-  - Simple Match hits:           3  ( 75.0 %)
+  - Simple Match hits:                 3  ( 75.0 %)
 ])
 
 dnl Flag as Rx partial.
 CHECK_FWD_PACKET(p1, p2, ol_l4_rx_csum_set_partial, [bad_frame], [good_frame])
 AT_CHECK([ovs-appctl dpif-netdev/pmd-perf-show | grep 'Simple Match hits'], [0], [dnl
-  - Simple Match hits:           4  ( 80.0 %)
+  - Simple Match hits:                 4  ( 80.0 %)
 ])
 
 OVS_VSWITCHD_STOP
@@ -3332,6 +3433,108 @@ AT_CHECK_UNQUOTED([ovs-pcap p2.pcap], [0], [dnl
 
 OVS_VSWITCHD_STOP
 AT_CLEANUP
+
+AT_SETUP([dpif-netdev - tso + l2 padding])
+AT_KEYWORDS([userspace offload])
+OVS_VSWITCHD_START(
+  [set Open_vSwitch . other_config:userspace-tso-enable=true -- \
+   add-br br1 -- set bridge br1 datapath-type=dummy -- \
+   add-port br1 p1 -- \
+       set Interface p1 type=dummy -- \
+   add-port br1 p2 -- \
+       set Interface p2 type=dummy])
+
+AT_CHECK([ovs-ofctl add-flow br1 in_port=p1,actions=output:p2])
+
+AT_CHECK([ovs-vsctl set Interface p2 options:tx_pcap=p2.pcap -- \
+                    set Interface p1 options:ol_tso_segsz=500])
+
+dnl IPv4/TCP and IPv6/TCP packets with 1000 bytes of payload.
+AT_DATA([tcp4_frame], m4_join([],
+dnl p = Ether(src='8a:bf:7e:2f:05:84', dst='0a:8f:39:4f:e0:73')
+[0a8f394fe0738abf7e2f05840800],
+dnl p /= IP(src='192.168.123.2', dst='192.168.123.1', tos=1, id=0)
+[45010410000000004006ff92c0a87b02c0a87b01],
+dnl p /= TCP(sport=54392, dport=5201, flags='A', window=0)
+[d47814510000000000000000501000004bce0000],
+dnl p /= Raw(bytes(1000))
+m4_format([%02000d], [0])
+))
+
+AT_DATA([tcp6_frame], m4_join([],
+dnl p = Ether(src='8a:bf:7e:2f:05:84', dst='0a:8f:39:4f:e0:73')
+[0a8f394fe0738abf7e2f058486dd],
+dnl p /= IPv6(src='2001:cafe::88', dst='2001:cafe::92', hlim=0)
+[6000000003fc06002001cafe0000000000000000000000882001cafe000000000000000000000092],
+dnl p /= TCP(sport=54392, dport=5201, flags='A', window=0)
+[d4781451000000000000000050100000ec090000],
+dnl p /= Raw(bytes(1000))
+m4_format([%02000d], [0])
+))
+
+dnl Append L2 padding shorter (10 bytes) and longer (600 bytes) than the
+dnl TCP header and payload of the first segment.
+pad_short=$(printf '%0*d' 20 0)
+pad_long=$(printf '%0*d' 1200 0)
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 "$(cat tcp4_frame)${pad_short}"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 "$(cat tcp4_frame)${pad_long}"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 "$(cat tcp6_frame)${pad_short}"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 "$(cat tcp6_frame)${pad_long}"])
+
+dnl Expected segments, each with 500 bytes of TCP payload and no padding.
+AT_DATA([tcp4_seg1], m4_join([],
+dnl p = Ether(src='8a:bf:7e:2f:05:84', dst='0a:8f:39:4f:e0:73')
+[0a8f394fe0738abf7e2f05840800],
+dnl p /= IP(src='192.168.123.2', dst='192.168.123.1', tos=1, id=0)
+[4501021c0000000040060187c0a87b02c0a87b01],
+dnl p /= TCP(sport=54392, dport=5201, seq=0, flags='A', window=0)
+[d47814510000000000000000501000004dc20000],
+dnl p /= Raw(bytes(500))
+m4_format([%01000d], [0])
+))
+
+AT_DATA([tcp4_seg2], m4_join([],
+dnl p = Ether(src='8a:bf:7e:2f:05:84', dst='0a:8f:39:4f:e0:73')
+[0a8f394fe0738abf7e2f05840800],
+dnl p /= IP(src='192.168.123.2', dst='192.168.123.1', tos=1, id=1)
+[4501021c0001000040060186c0a87b02c0a87b01],
+dnl p /= TCP(sport=54392, dport=5201, seq=500, flags='A', window=0)
+[d4781451000001f400000000501000004bce0000],
+dnl p /= Raw(bytes(500))
+m4_format([%01000d], [0])
+))
+
+AT_DATA([tcp6_seg1], m4_join([],
+dnl p = Ether(src='8a:bf:7e:2f:05:84', dst='0a:8f:39:4f:e0:73')
+[0a8f394fe0738abf7e2f058486dd],
+dnl p /= IPv6(src='2001:cafe::88', dst='2001:cafe::92', hlim=0)
+[60000000020806002001cafe0000000000000000000000882001cafe000000000000000000000092],
+dnl p /= TCP(sport=54392, dport=5201, seq=0, flags='A', window=0)
+[d4781451000000000000000050100000edfd0000],
+dnl p /= Raw(bytes(500))
+m4_format([%01000d], [0])
+))
+
+AT_DATA([tcp6_seg2], m4_join([],
+dnl p = Ether(src='8a:bf:7e:2f:05:84', dst='0a:8f:39:4f:e0:73')
+[0a8f394fe0738abf7e2f058486dd],
+dnl p /= IPv6(src='2001:cafe::88', dst='2001:cafe::92', hlim=0)
+[60000000020806002001cafe0000000000000000000000882001cafe000000000000000000000092],
+dnl p /= TCP(sport=54392, dport=5201, seq=500, flags='A', window=0)
+[d4781451000001f40000000050100000ec090000],
+dnl p /= Raw(bytes(500))
+m4_format([%01000d], [0])
+))
+
+dnl Both padding sizes must produce the same pair of segments.
+AT_CHECK([cat tcp4_seg1 tcp4_seg2 tcp4_seg1 tcp4_seg2 \
+              tcp6_seg1 tcp6_seg2 tcp6_seg1 tcp6_seg2 > expected])
+AT_CHECK([ovs-pcap p2.pcap > actual])
+AT_CHECK([diff -u expected actual])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
 
 AT_SETUP([dpif-netdev - tunnel tso fallback])
 AT_KEYWORDS([userspace offload])

@@ -31,7 +31,7 @@ vSwitch source code or webpage version control repository.
 ================================== ===============================================
 Name                               Email
 ================================== ===============================================
-Aaron Conole                       aconole@redhat.com
+Aaron Conole                       aconole@ovn.org
 Aaron Rosen                        arosen@clemson.edu
 Abhiram R N                        abhiramrn@gmail.com
 Adrian Guzowski                    adrian.guzowski@exatel.pl
@@ -70,6 +70,7 @@ Andre McCurdy                      armccurdy@gmail.com
 Andy Hill                          hillad@gmail.com
 Andy Southgate                     andy.southgate@citrix.com
 Andy Zhou                          azhou@ovn.org
+Anil Kaushik                       anilkaushikwireless@gmail.com
 Ankur Sharma                       ankursharma@vmware.com
 Anoob Soman                        anoob.soman@citrix.com
 Ansis Atteka                       aatteka@vmware.com
@@ -115,6 +116,7 @@ Christopher Aubut                  christopher@aubut.me
 Chuck Short                        zulcss@ubuntu.com
 Cian Ferriter                      cian.ferriter@intel.com
 Ciara Loftus                       ciara.loftus@intel.com
+Clemens Famulla-Conrad             cfamullaconrad@suse.com
 Clint Byrum                        clint@fewbar.com
 Colin Watson                       cjwatson@ubuntu.com
 Cong Wang                          amwang@redhat.com
@@ -160,7 +162,7 @@ Dustin Lundquist                   dustin@null-ptr.net
 Ed Maste                           emaste@freebsd.org
 Ed Swierk                          eswierk@skyportsystems.com
 Edouard Bourguignon                madko@linuxed.net
-Eelco Chaudron                     echaudro@redhat.com
+Eelco Chaudron                     echaudron@ovn.org
 Eiichi Tsukata                     eiichi.tsukata@nutanix.com
 Eli Britstein                      elibr@nvidia.com
 Eli Oliver                         eoliver@redhat.com
@@ -201,6 +203,7 @@ Gal Sagie                          gal.sagie@gmail.com
 Genevieve LEsperance               glesperance@pivotal.io
 Geoffrey Wossum                    gwossum@acm.org
 Gianluca Merlo                     gianluca.merlo@gmail.com
+Girish Kumar                       2girishkumar@gmail.com
 Giuseppe Lettieri                  g.lettieri@iet.unipi.it
 Glen Gibb                          grg@stanford.edu
 Gowrishankar Muthukrishnan         gmuthukr@redhat.com
@@ -288,6 +291,7 @@ Krishna Kondaka                    kkondaka@vmware.com
 Kyle Mestery                       mestery@mestery.com
 Kyle Simpson                       kyleandrew.simpson@gmail.com
 Kyle Upton                         kupton@baymicrosystems.com
+Kyuyeong Lee                       kyu0.lee@samsung.com
 Lance Yang                         lance.yang@arm.com
 Lance Richardson                   lance.richardson@broadcom.com
 Lars Kellogg-Stedman               lars@redhat.com
@@ -496,13 +500,13 @@ Todd Deshane                       deshantm@gmail.com
 Tom Everman                        teverman@google.com
 Tomasz Konieczny                   tomaszx.konieczny@intel.com
 Toms Atteka                        cpp.code.lv@gmail.com
+Tonghao Zhang                      xiangxia.m.yue@gmail.com
 Tony van der Peet                  tony.vanderpeet@alliedtelesis.co.nz
 Torgny Lindberg                    torgny.lindberg@ericsson.com
+Tristan Madani                     tristan@talencesecurity.com
 Tsvi Slonim                        tsvi@toroki.com
 Tuan Nguyen                        tuan.nguyen@veriksystems.com
 Tyler Coumbes                      coumbes@gmail.com
-Tony van der Peet                  tony.vanderpeet@alliedtelesis.co.nz
-Tonghao Zhang                      xiangxia.m.yue@gmail.com
 Usman Ansari                       ua1422@gmail.com
 Valient Gough                      vgough@pobox.com
 Vasu Dasari                        vdasari@gmail.com

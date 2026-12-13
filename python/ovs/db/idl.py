@@ -703,7 +703,7 @@ class Idl(object):
         # New condition will be sent out after all already requested ones
         # are acked.
         if table.condition_state.new:
-            any_reqs = any(t.condition_state.request
+            any_reqs = any(t.condition_state.requested is not None
                            for t in self.tables.values())
             return self.cond_seqno + int(any_reqs) + 1
 
@@ -962,7 +962,7 @@ class Idl(object):
                 self.cooperative_yield()
 
                 if version in (OVSDB_UPDATE2, OVSDB_UPDATE3):
-                    changes = self.__process_update2(table, uuid, row_update)
+                    changes = self._process_update2(table, uuid, row_update)
                     if changes and tables is not self.server_tables:
                         notices.append(changes)
                         self.change_seqno += 1
@@ -984,7 +984,7 @@ class Idl(object):
         for notice in notices:
             self.notify(*notice)
 
-    def __process_update2(self, table, uuid, row_update):
+    def _process_update2(self, table, uuid, row_update):
         """Returns Notice if a column changed, False otherwise."""
         row = table.rows.get(uuid)
         if "delete" in row_update:
@@ -1006,18 +1006,20 @@ class Idl(object):
             else:
                 row_update = row_update['initial']
             self.__add_default(table, row_update)
-            changed = self.__row_update(table, row, row_update)
+            self.__row_update(table, row, row_update)
             table.rows[uuid] = row
-            if changed:
-                return Notice(ROW_CREATE, row)
+
+            return Notice(ROW_CREATE, row)
         elif "modify" in row_update:
             if not row:
                 raise error.Error('Modify non-existing row')
 
             del table.rows[uuid]
-            old_row = self.__apply_diff(table, row, row_update['modify'])
+            old_row, changed = self._apply_diff(table, row,
+                                                row_update['modify'])
             table.rows[uuid] = row
-            return Notice(ROW_UPDATE, row, Row(self, table, uuid, old_row))
+            if changed:
+                return Notice(ROW_UPDATE, row, Row(self, table, uuid, old_row))
         else:
             raise error.Error('<row-update> unknown operation',
                               row_update)
@@ -1152,8 +1154,9 @@ class Idl(object):
                     if column.type.n_min != 0 and not column.type.is_map():
                         row_update[column.name] = self.__column_name(column)
 
-    def __apply_diff(self, table, row, row_diff):
+    def _apply_diff(self, table, row, row_diff):
         old_row = {}
+        changed = False
         for column_name, datum_diff_json in row_diff.items():
             column = table.columns.get(column_name)
             if not column:
@@ -1170,12 +1173,19 @@ class Idl(object):
                           % (column_name, table.name, e))
                 continue
 
-            old_row[column_name] = row._data[column_name].copy()
+            # Datum.diff() mutates the datum in place for sets and maps and
+            # returns 'self', so compare the new value against the pre-diff
+            # copy rather than against row._data[column_name] (which diff()
+            # may already have updated).
+            old = row._data[column_name].copy()
             datum = row._data[column_name].diff(datum_diff)
-            if datum != row._data[column_name]:
+            if datum != old:
+                old_row[column_name] = old
                 row._data[column_name] = datum
+                if column.alert:
+                    changed = True
 
-        return old_row
+        return old_row, changed
 
     def __row_update(self, table, row, row_json):
         changed = False
@@ -2168,10 +2178,19 @@ class Transaction(object):
 
     def _process_reply(self, msg):
         if msg.type == ovs.jsonrpc.Message.T_ERROR:
-            self._status = Transaction.ERROR
+            if msg.error == "canceled":
+                # ovsdb-server uses this error message to indicate that the
+                # transaction was canceled because the database in question was
+                # removed, converted, etc.
+                self._status = Transaction.TRY_AGAIN
+            else:
+                self._status = Transaction.ERROR
+                self.__set_error_json(msg.error)
         elif not isinstance(msg.result, (list, tuple)):
             # XXX rate-limit
             vlog.warn('reply to "transact" is not JSON array')
+            self._status = Transaction.ERROR
+            self.__set_error_json(msg.result)
         else:
             hard_errors = False
             soft_errors = False
@@ -2191,11 +2210,14 @@ class Transaction(object):
                             soft_errors = True
                         elif error == "not owner":
                             lock_errors = True
-                        elif error == "aborted":
-                            pass
-                        else:
+                        elif error == "not allowed":
                             hard_errors = True
                             self.__set_error_json(op)
+                        elif error != "aborted":
+                            hard_errors = True
+                            self.__set_error_json(op)
+                            # XXX rate-limit
+                            vlog.warn("transaction error: %s" % self._error)
                 else:
                     hard_errors = True
                     self.__set_error_json(op)

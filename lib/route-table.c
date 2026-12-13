@@ -45,6 +45,7 @@
  * in case we're building with old headers. (We can't test for it with #ifdef
  * because it's an enum.) */
 #define RTA_MARK 16 /* Linux 2.6.36 */
+#define RTA_NH_ID 30 /* Linux 5.3 */
 #define FRA_SUPPRESS_PREFIXLEN 14 /* Linux 3.12 */
 #define FRA_TABLE 15 /* Linux 2.6.19 */
 #define FRA_PROTOCOL 21 /* Linux 4.17 */
@@ -96,7 +97,6 @@ static void route_table_change(struct route_table_msg *, void *aux);
 static void rules_change(const struct route_table_msg *, void *aux);
 static void route_map_clear(void);
 
-static void name_table_init(void);
 static void name_table_change(const struct rtnetlink_change *, void *);
 
 static void
@@ -135,6 +135,7 @@ route_table_init(void)
     ovs_assert(!route6_notifier);
     ovs_assert(!rule_notifier);
     ovs_assert(!rule6_notifier);
+    ovs_assert(!name_notifier);
 
     ovs_router_init();
     nln = nln_create(NETLINK_ROUTE, route_nln_parse, &nln_rtmsg_change);
@@ -154,7 +155,8 @@ route_table_init(void)
                             (nln_notify_func *) rules_change, NULL);
 
     route_table_reset();
-    name_table_init();
+
+    name_notifier = rtnetlink_notifier_create(name_table_change, NULL);
 
     ovs_mutex_unlock(&route_table_mutex);
 }
@@ -468,6 +470,7 @@ route_table_parse__(struct ofpbuf *buf, size_t ofs,
         [RTA_PRIORITY] = { .type = NL_A_U32, .optional = true },
         [RTA_VIA] = { .type = NL_A_RTA_VIA, .optional = true },
         [RTA_MULTIPATH] = { .type = NL_A_NESTED, .optional = true },
+        [RTA_NH_ID] = { .type = NL_A_U32, .optional = true },
     };
 
     static const struct nl_policy policy6[] = {
@@ -480,6 +483,7 @@ route_table_parse__(struct ofpbuf *buf, size_t ofs,
         [RTA_PRIORITY] = { .type = NL_A_U32, .optional = true },
         [RTA_VIA] = { .type = NL_A_RTA_VIA, .optional = true },
         [RTA_MULTIPATH] = { .type = NL_A_NESTED, .optional = true },
+        [RTA_NH_ID] = { .type = NL_A_U32, .optional = true },
     };
 
     struct nlattr *attrs[ARRAY_SIZE(policy)];
@@ -585,6 +589,9 @@ route_table_parse__(struct ofpbuf *buf, size_t ofs,
         if (attrs[RTA_PRIORITY]) {
             change->rd.rta_priority = nl_attr_get_u32(attrs[RTA_PRIORITY]);
         }
+        if (attrs[RTA_NH_ID]) {
+            change->rd.rta_nhid = nl_attr_get_u32(attrs[RTA_NH_ID]);
+        }
         if (attrs[RTA_VIA]) {
             const struct rtvia *rtvia = nl_attr_get(attrs[RTA_VIA]);
             ovs_be32 addr;
@@ -673,9 +680,16 @@ route_table_parse__(struct ofpbuf *buf, size_t ofs,
         if (route_type_needs_nexthop(rtm->rtm_type)
             && !attrs[RTA_OIF] && !attrs[RTA_GATEWAY]
             && !attrs[RTA_VIA] && !attrs[RTA_MULTIPATH]) {
-            VLOG_DBG_RL(&rl, "route message needs an RTA_OIF, RTA_GATEWAY, "
-                             "RTA_VIA or RTA_MULTIPATH attribute");
-            goto error_out;
+            if (!attrs[RTA_NH_ID]) {
+                VLOG_DBG_RL(&rl, "route message needs an RTA_OIF, "
+                                 "RTA_GATEWAY, RTA_VIA, RTA_MULTIPATH or "
+                                 "RTA_NH_ID attribute");
+                goto error_out;
+            }
+
+            /* The next hop is in the nexthop object named by RTA_NH_ID, so
+             * the entry added at the start of parsing was never filled in. */
+            route_data_destroy_nexthops__(&change->rd);
         }
         /* Add any additional RTA attribute processing before RTA_MULTIPATH. */
 
@@ -786,14 +800,6 @@ route_table_fallback_lookup(const struct in6_addr *ip6_dst OVS_UNUSED,
 
 
 /* name_table . */
-
-static void
-name_table_init(void)
-{
-    name_notifier = rtnetlink_notifier_create(name_table_change, NULL);
-}
-
-
 static void
 name_table_change(const struct rtnetlink_change *change,
                   void *aux OVS_UNUSED)

@@ -1690,7 +1690,10 @@ xlate_lookup_ofproto_(const struct dpif_backer *backer,
              * the packet originated from OFPP_CONTROLLER passed
              * through a patch port.
              *
-             * OFPP_NONE can also indicate that a bond caused recirculation. */
+             * OFPP_NONE can also indicate that a bond caused recirculation,
+             * or that an OpenFlow action (e.g. load:0xffff->NXM_OF_IN_PORT[])
+             * cleared the OF in_port mid-pipeline before a freeze (as OVN
+             * does at logical-datapath crossings). */
             struct uuid uuid = recirc_id_node->state.ofproto_uuid;
             const struct xbridge *bridge = xbridge_lookup_by_uuid(xcfg, &uuid);
 
@@ -1699,6 +1702,22 @@ xlate_lookup_ofproto_(const struct dpif_backer *backer,
                     !get_ofp_port(bridge, in_port)) {
                     goto xport_lookup;
                 }
+
+                /* If there is a datapath port associated with this flow and
+                 * it no longer exists, the flow is stale and must be evicted,
+                 * so fall through to xport_lookup. */
+                if (flow->in_port.odp_port != ODPP_NONE) {
+                    const struct ofport_dpif *ingress;
+
+                    ingress = tnl_port_should_receive(flow)
+                              ? tnl_port_receive(flow)
+                              : odp_port_to_ofport(backer,
+                                                   flow->in_port.odp_port);
+                    if (!ingress) {
+                        goto xport_lookup;
+                    }
+                }
+
                 if (errorp) {
                     *errorp = NULL;
                 }
@@ -3688,6 +3707,14 @@ process_special(struct xlate_ctx *ctx, const struct xport *xport)
     }
 }
 
+/* True if 'gw' is a real next hop.  Treat :: and ::ffff:0.0.0.0 as unset. */
+static bool
+route_gw_is_set(const struct in6_addr *gw)
+{
+    return ipv6_addr_is_set(gw)
+           && (!IN6_IS_ADDR_V4MAPPED(gw) || in6_addr_get_mapped_ipv4(gw));
+}
+
 static int
 tnl_route_lookup_flow(const struct xlate_ctx *ctx,
                       const struct flow *oflow,
@@ -3704,12 +3731,7 @@ tnl_route_lookup_flow(const struct xlate_ctx *ctx,
         return -ENOENT;
     }
 
-    if (ipv6_addr_is_set(&gw) &&
-        (!IN6_IS_ADDR_V4MAPPED(&gw) || in6_addr_get_mapped_ipv4(&gw))) {
-        *ip = gw;
-    } else {
-        *ip = dst;
-    }
+    *ip = route_gw_is_set(&gw) ? gw : dst;
 
     HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
         if (!strncmp(xbridge->name, out_dev, IFNAMSIZ)) {
@@ -4435,6 +4457,24 @@ static bool check_neighbor_reply(struct xlate_ctx *ctx, struct flow *flow)
     return false;
 }
 
+/* True if the route to 'ip' is on-link through 'xport'.  'src' is the
+ * underlay source native output would pass, or unset. */
+static bool
+is_onlink(const struct xport *xport, uint32_t mark,
+          const struct in6_addr *ip, const struct in6_addr *src)
+{
+    struct in6_addr src6 = *src;
+    char out_dev[IFNAMSIZ];
+    struct in6_addr gw;
+
+    if (!ovs_router_lookup(mark, ip, out_dev, &src6, &gw)
+        || route_gw_is_set(&gw)) {
+        return false;
+    }
+
+    return !strcmp(out_dev, netdev_get_name(xport->netdev));
+}
+
 static bool
 terminate_native_tunnel(struct xlate_ctx *ctx, const struct xport *xport,
                         struct flow *flow, struct flow_wildcards *wc,
@@ -4461,16 +4501,23 @@ terminate_native_tunnel(struct xlate_ctx *ctx, const struct xport *xport,
         } else if (*tnl_port != ODPP_NONE &&
                    ctx->xin->allow_side_effects &&
                    dl_type_is_ip_any(flow->dl_type)) {
-            struct eth_addr mac = flow->dl_src;
-            struct in6_addr s_ip6;
+            struct in6_addr s_ip6, d_ip6, src;
+            uint32_t mark;
 
             if (flow->dl_type == htons(ETH_TYPE_IP)) {
                 in6_addr_set_mapped_ipv4(&s_ip6, flow->nw_src);
+                in6_addr_set_mapped_ipv4(&d_ip6, flow->nw_dst);
             } else {
                 s_ip6 = flow->ipv6_src;
+                d_ip6 = flow->ipv6_dst;
             }
 
-            tnl_neigh_set(ctx->xbridge->name, &s_ip6, mac);
+            /* Another port on this bridge may use a different underlay. */
+            if (tnl_port_get_egress_params(*tnl_port, &s_ip6, &d_ip6,
+                                           flow->packet_type, &mark, &src)
+                && is_onlink(xport, mark, &s_ip6, &src)) {
+                tnl_neigh_set(ctx->xbridge->name, &s_ip6, flow->dl_src);
+            }
         }
     }
 
