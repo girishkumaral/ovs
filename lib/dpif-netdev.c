@@ -7259,7 +7259,8 @@ static bool
 dp_netdev_flow_tnl_eth_src_matches(const struct dp_netdev_flow *flow,
                                    const struct dp_packet *packet)
 {
-    return !flow_tnl_dst_is_set(&packet->md.tunnel)
+    return packet->md.recirc_id
+           || !packet->md.tnl_eth_valid
            || eth_addr_is_zero(packet->md.tnl_eth_src)
            || eth_addr_equals(packet->md.tnl_eth_src, flow->tnl_eth_src);
 }
@@ -7608,7 +7609,8 @@ handle_packet_upcall(struct dp_netdev_pmd_thread *pmd,
     int error;
     uint64_t cycles = cycles_counter_update(&pmd->perf_stats);
     odp_port_t orig_in_port = packet->md.orig_in_port;
-    struct eth_addr tnl_eth_src = (flow_tnl_dst_is_set(&packet->md.tunnel)
+    struct eth_addr tnl_eth_src = (!packet->md.recirc_id
+                                   && packet->md.tnl_eth_valid
                                    ? packet->md.tnl_eth_src : eth_addr_zero);
 
     match.tun_md.valid = false;
@@ -7669,6 +7671,20 @@ handle_packet_upcall(struct dp_netdev_pmd_thread *pmd,
         uint32_t hash = dp_netdev_flow_hash(&netdev_flow->ufid);
         smc_insert(pmd, key, hash);
         emc_probabilistic_insert(pmd, key, netdev_flow);
+    } else if (!eth_addr_is_zero(tnl_eth_src)) {
+        struct dp_netdev_flow *netdev_flow;
+
+        ovs_mutex_lock(&pmd->flow_mutex);
+        netdev_flow = dp_netdev_pmd_lookup_flow(pmd, key, NULL);
+        if (netdev_flow && !netdev_flow->dead) {
+            netdev_flow->tnl_eth_src = tnl_eth_src;
+            uint32_t hash = dp_netdev_flow_hash(&netdev_flow->ufid);
+            ovs_mutex_unlock(&pmd->flow_mutex);
+            smc_insert(pmd, key, hash);
+            emc_probabilistic_insert(pmd, key, netdev_flow);
+        } else {
+            ovs_mutex_unlock(&pmd->flow_mutex);
+        }
     }
     if (pmd_perf_metrics_enabled(pmd)) {
         /* Update upcall stats. */

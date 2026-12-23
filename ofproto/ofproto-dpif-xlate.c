@@ -4494,6 +4494,32 @@ xport_matches_tnl_dst(const struct xport *xport, const struct eth_addr dmac,
     return ret;
 }
 
+/* Returns true if 'target' is the unique port owning both 'dmac' and 'dst'. */
+static bool
+xport_uniquely_matches_tnl_dst(const struct xlate_ctx *ctx,
+                               const struct xport *target,
+                               const struct eth_addr dmac,
+                               const struct in6_addr *dst)
+{
+    struct xbridge *xbridge;
+
+    if (!xport_matches_tnl_dst(target, dmac, dst)) {
+        return false;
+    }
+
+    HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
+        struct xport *port;
+
+        HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
+            if (port != target && xport_matches_tnl_dst(port, dmac, dst)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 /* Learn the outer source MAC of a native tunnel packet after decap, only if
  * the return route is on-link through the tunnel termination device. */
 static void
@@ -4506,6 +4532,10 @@ tnl_snoop_decap(const struct xlate_ctx *ctx, const struct xport *in_port,
     char out_dev[IFNAMSIZ];
     struct xport *out_port;
     uint32_t mark;
+
+    if (!packet->md.tnl_eth_valid) {
+        return;
+    }
 
     smac = packet->md.tnl_eth_src;
     dmac = packet->md.tnl_eth_dst;
@@ -4529,7 +4559,8 @@ tnl_snoop_decap(const struct xlate_ctx *ctx, const struct xport *in_port,
     }
 
     out_port = tnl_find_out_port(ctx, out_dev);
-    if (!out_port || !xport_matches_tnl_dst(out_port, dmac, &d_ip6)) {
+    if (!out_port
+        || !xport_uniquely_matches_tnl_dst(ctx, out_port, dmac, &d_ip6)) {
         return;
     }
 
@@ -8559,8 +8590,9 @@ xlate_actions(struct xlate_in *xin, struct xlate_out *xout)
         ctx.xin->xport_uuid = in_port->uuid;
     }
 
-    if (!xin->frozen_state && in_port && in_port->is_tunnel
-        && xin->allow_side_effects && xin->packet
+    if (!xin->frozen_state && !flow->recirc_id && in_port
+        && in_port->is_tunnel && xin->allow_side_effects && xin->packet
+        && xin->packet->md.tnl_eth_valid
         && ovs_native_tunneling_is_on(xbridge->ofproto)
         && flow_tnl_dst_is_set(&flow->tunnel)) {
         tnl_snoop_decap(&ctx, in_port, flow, xin->packet);

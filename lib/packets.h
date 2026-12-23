@@ -114,6 +114,7 @@ PADDED_MEMBERS_CACHELINE_MARKER(CACHE_LINE_SIZE, cacheline0,
     struct conn *conn;          /* Cached conntrack connection. */
     bool reply;                 /* True if reply direction. */
     bool icmp_related;          /* True if ICMP related. */
+    bool tnl_eth_valid;         /* True if tnl_eth_src/dst are valid. */
 );
 
 PADDED_MEMBERS_CACHELINE_MARKER(CACHE_LINE_SIZE, cacheline1,
@@ -178,6 +179,7 @@ pkt_metadata_init(struct pkt_metadata *md, odp_port_t port)
     md->in_port.odp_port = port;
     md->orig_in_port = port;
     md->conn = NULL;
+    md->tnl_eth_valid = false;
 }
 
 /* This function prefetches the cachelines touched by pkt_metadata_init()
