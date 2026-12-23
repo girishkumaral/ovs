@@ -2280,6 +2280,20 @@ AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.7.7.92], [0], [dnl
 10.7.7.92                                     f8:bc:12:44:de:ad   br0
 ])
 
+dnl Step 4: Subsequent unchanged packets with the new MAC must hit the
+dnl datapath fast path (no further xlate_actions upcalls).
+xlate_before=$(ovs-appctl coverage/read-counter xlate_actions)
+AT_CHECK([ovs-appctl netdev-dummy/receive p0   'NSNOOP_PKT_EX([0a07075c], [65e3], [000005], [f8bc1244dead])'])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0   'NSNOOP_PKT_EX([0a07075c], [65e3], [000005], [f8bc1244dead])'])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0   'NSNOOP_PKT_EX([0a07075c], [65e3], [000005], [f8bc1244dead])'])
+xlate_after=$(ovs-appctl coverage/read-counter xlate_actions)
+AT_CHECK([test "$xlate_before" -eq "$xlate_after"])
+AT_CHECK([ovs-appctl dpif/dump-flows int-br | grep -q 'tun_id=0x5.*packets:3,'])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-ofctl dump-ports int-br | grep 'port  2'], [0], [dnl
+  port  2: rx pkts=5, bytes=210, drop=?, errs=?, frame=?, over=?, crc=?
+])
+
 OVS_VSWITCHD_STOP(["/receive tunnel port not found/d"])
 AT_CLEANUP
 
@@ -2309,5 +2323,32 @@ AT_CHECK([ovs-appctl netdev-dummy/receive p0   'NSNOOP_PKT_EX([0101025c], [73e9]
 OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '1.1.2.92.*f8:bc:12:44:be:ef'])
 
 OVS_WAIT_UNTIL([ovs-ofctl dump-ports int-br | grep -q 'port  2: rx pkts=3,'])
+OVS_VSWITCHD_STOP(["/receive tunnel port not found/d"])
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - neigh snoop ambiguous underlay])
+OVS_VSWITCHD_START(
+  [add-port br0 p0 -- set Interface p0 type=dummy ofport_request=1                          other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-br br1 -- set bridge br1 datapath_type=dummy                     other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-port int-br t1 -- set Interface t1                        type=vxlan options:remote_ip=1.1.2.92 options:key=123                        ofport_request=2])
+AT_CHECK([ovs-ofctl add-flow br0 actions=LOCAL])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br1 1.1.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 1.1.2.92 aa:bb:cc:00:00:09], [0], [OK
+])
+AT_CHECK([ovs-appctl revalidator/purge])
+
+dnl Both br0 and br1 own aa:55:aa:55:00:00 and 1.1.2.88; fail closed.
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0101025c], [73e9])'])
+AT_CHECK([ovs-ofctl dump-ports int-br | grep 'port  2'], [0], [dnl
+  port  2: rx pkts=1, bytes=42, drop=?, errs=?, frame=?, over=?, crc=?
+])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 1.1.2.92], [0], [dnl
+1.1.2.92                                      aa:bb:cc:00:00:09   br0
+])
+
 OVS_VSWITCHD_STOP(["/receive tunnel port not found/d"])
 AT_CLEANUP
