@@ -2186,3 +2186,128 @@ AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.7.7.92], [0], [dnl
 
 OVS_VSWITCHD_STOP(["/receive tunnel port not found/d"])
 AT_CLEANUP
+
+dnl VXLAN to 1.1.2.88:4789.  $1 = outer src IP, $2 = IPv4 checksum,
+dnl $3 = VNI (6 hex digits), $4 = outer src MAC (12 hex digits).
+m4_define([NSNOOP_PKT_EX], [aa55aa550000$4[]08004500004e000100004011$2$1[]01010258c85312b5003a00000c000003$3[]00ffffffffffff00000000000008004500001c0001000040117cce7f0000017f0000010035003500080172])
+
+AT_SETUP([tunnel_push_pop - neigh snoop outer header rewrite])
+OVS_VSWITCHD_START(
+  [add-port br0 p0 -- set Interface p0 type=dummy ofport_request=1                          other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-port int-br t_onlink -- set Interface t_onlink                        type=vxlan options:remote_ip=1.1.2.92 options:key=123                        options:egress_pkt_mark=100 ofport_request=2                     -- add-port int-br t_routed -- set Interface t_routed                        type=vxlan options:remote_ip=10.8.8.92 options:key=123                        options:egress_pkt_mark=200 ofport_request=3])
+AT_CHECK([ovs-ofctl add-flow br0   "ip,nw_src=10.8.8.92,actions=mod_dl_src:f8:bc:12:44:de:ad,mod_nw_src:1.1.2.92,LOCAL"])
+AT_CHECK([ovs-ofctl add-flow br0   "ip,nw_src=1.1.2.92,actions=mod_nw_src:10.8.8.92,LOCAL"])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 10.8.8.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 1.1.2.92/32 br0 pkt_mark=100], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.8.8.92/32 br0 1.1.2.1 pkt_mark=200],          [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.8.8.92 aa:bb:cc:00:00:09], [0], [OK
+])
+
+dnl Rewrite routed 10.8.8.92 -> on-link 1.1.2.92 with new outer src MAC.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a08085c], [64e2])'])
+AT_CHECK([ovs-ofctl dump-ports int-br | grep 'port  2'], [0], [dnl
+  port  2: rx pkts=1, bytes=42, drop=?, errs=?, frame=?, over=?, crc=?
+])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 1.1.2.92], [0], [dnl
+1.1.2.92                                      f8:bc:12:44:de:ad   br0
+])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.8.8.92], [0], [dnl
+10.8.8.92                                     aa:bb:cc:00:00:09   br0
+])
+
+dnl Rewrite on-link 1.1.2.92 -> routed 10.8.8.92 (mark 200): do not learn.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0101025c], [73e9])'])
+AT_CHECK([ovs-ofctl dump-ports int-br | grep 'port  3'], [0], [dnl
+  port  3: rx pkts=1, bytes=42, drop=?, errs=?, frame=?, over=?, crc=?
+])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.8.8.92], [0], [dnl
+10.8.8.92                                     aa:bb:cc:00:00:09   br0
+])
+
+OVS_VSWITCHD_STOP(["/receive tunnel port not found/d"])
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - neigh snoop warm cache different VNIs])
+OVS_VSWITCHD_START(
+  [add-port br0 p0 -- set Interface p0 type=dummy ofport_request=1                          other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-port int-br t_fixed -- set Interface t_fixed                        type=vxlan options:remote_ip=10.7.7.92 options:key=5                        options:egress_pkt_mark=1234 ofport_request=2                     -- add-port int-br t_flow -- set Interface t_flow                        type=vxlan options:remote_ip=10.7.7.92                        options:key=flow ofport_request=3])
+AT_CHECK([ovs-ofctl add-flow br0 actions=LOCAL])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 10.7.7.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.7.7.92/32 br0 1.1.2.1], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.7.7.92/32 br0 pkt_mark=1234], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.7.7.92 aa:bb:cc:00:00:05], [0], [OK
+])
+AT_CHECK([ovs-appctl revalidator/purge])
+
+dnl Step 1: VNI 123 selects routed t_flow; outer tnl_pop flow is now cached.
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a07075c], [65e3])'])
+AT_CHECK([ovs-ofctl dump-ports int-br | grep 'port  3'], [0], [dnl
+  port  3: rx pkts=1, bytes=42, drop=?, errs=?, frame=?, over=?, crc=?
+])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.7.7.92], [0], [dnl
+10.7.7.92                                     aa:bb:cc:00:00:05   br0
+])
+
+dnl Step 2: Same outer tuple, VNI 5 without purge selects on-link t_fixed.
+AT_CHECK([ovs-appctl netdev-dummy/receive p0   'NSNOOP_PKT_EX([0a07075c], [65e3], [000005], [f8bc1244cafe])'])
+AT_CHECK([ovs-ofctl dump-ports int-br | grep 'port  2'], [0], [dnl
+  port  2: rx pkts=1, bytes=42, drop=?, errs=?, frame=?, over=?, crc=?
+])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.7.7.92], [0], [dnl
+10.7.7.92                                     f8:bc:12:44:ca:fe   br0
+])
+
+dnl Step 3: Same outer IP and VNI 5 without purge, changed outer src MAC.
+AT_CHECK([ovs-appctl netdev-dummy/receive p0   'NSNOOP_PKT_EX([0a07075c], [65e3], [000005], [f8bc1244dead])'])
+AT_CHECK([ovs-ofctl dump-ports int-br | grep 'port  2'], [0], [dnl
+  port  2: rx pkts=2, bytes=84, drop=?, errs=?, frame=?, over=?, crc=?
+])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.7.7.92], [0], [dnl
+10.7.7.92                                     f8:bc:12:44:de:ad   br0
+])
+
+OVS_VSWITCHD_STOP(["/receive tunnel port not found/d"])
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - neigh snoop pmd port reconfig])
+OVS_VSWITCHD_START(
+  [add-port br0 p0 -- set Interface p0 type=dummy-pmd ofport_request=1                          other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-port int-br t1 -- set Interface t1                        type=vxlan options:remote_ip=1.1.2.92 options:key=123                        ofport_request=2])
+AT_CHECK([ovs-ofctl add-flow br0 actions=LOCAL])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 1.1.2.92 aa:bb:cc:00:00:01], [0], [OK
+])
+AT_CHECK([ovs-appctl revalidator/purge])
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0101025c], [73e9])'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '1.1.2.92.*f8:bc:12:44:ca:fe'])
+
+dnl Reconfigure PMD and tunnel ports while sending tunnel traffic.
+AT_CHECK([ovs-vsctl add-port br0 p_tmp -- set Interface p_tmp type=dummy-pmd])
+AT_CHECK([ovs-vsctl add-port int-br t_tmp -- set Interface t_tmp                        type=vxlan options:remote_ip=1.1.2.93 options:key=123])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0   'NSNOOP_PKT_EX([0101025c], [73e9], [00007b], [f8bc1244dead])'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '1.1.2.92.*f8:bc:12:44:de:ad'])
+
+AT_CHECK([ovs-vsctl del-port int-br t_tmp -- del-port br0 p_tmp])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0   'NSNOOP_PKT_EX([0101025c], [73e9], [00007b], [f8bc1244beef])'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '1.1.2.92.*f8:bc:12:44:be:ef'])
+
+OVS_WAIT_UNTIL([ovs-ofctl dump-ports int-br | grep -q 'port  2: rx pkts=3,'])
+OVS_VSWITCHD_STOP(["/receive tunnel port not found/d"])
+AT_CLEANUP
