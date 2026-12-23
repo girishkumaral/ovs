@@ -743,37 +743,6 @@ tnl_port_get_type(const struct ofport_dpif *ofport) OVS_REQ_RDLOCK(rwlock)
                        netdev_get_type(tnl_port->netdev);
 }
 
-/* Looks up the overlay tunnel port for the decoded tunnel 'flow' and stores
- * its egress 'mark' (options:egress_pkt_mark, or 0 if unset) and 'src'
- * (configured local_ip, outer dst for local_ip=flow, or unset).  Returns true
- * if a matching tunnel port is found, false otherwise. */
-bool
-tnl_port_get_egress_params(const struct flow *flow,
-                           uint32_t *mark, struct in6_addr *src)
-    OVS_EXCLUDED(rwlock)
-{
-    const struct netdev_tunnel_config *cfg;
-    struct tnl_port *tnl_port;
-
-    *mark = 0;
-    *src = in6addr_any;
-
-    fat_rwlock_rdlock(&rwlock);
-    tnl_port = tnl_find(flow);
-    if (tnl_port) {
-        cfg = netdev_get_tunnel_config(tnl_port->netdev);
-        ovs_assert(cfg);
-
-        *mark = cfg->set_egress_pkt_mark ? cfg->egress_pkt_mark : 0;
-        *src = (cfg->ip_src_flow
-                ? flow_tnl_dst(&flow->tunnel)
-                : tnl_port->match.ipv6_src);
-    }
-    fat_rwlock_unlock(&rwlock);
-
-    return tnl_port != NULL;
-}
-
 int
 tnl_port_build_header(const struct ofport_dpif *ofport,
                       struct ovs_action_push_tnl *data,
